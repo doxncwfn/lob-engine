@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests (unit, proptest, feed sync, replay determinism, ui state)
+        run: cargo test --workspace --all-targets
+
+      - name: dhat zero-allocation hot-path gate (release)
+        run: |
+          cargo test --test zero_alloc --release
+          cargo test --test zero_alloc_l3 --release
+          cargo test --test zero_alloc_parsers --release
+
+      - name: Feature-split unit tests (feed wasm-parse & replay wasm-codec)
+        run: |
+          cargo test -p lob-feed --no-default-features --features wasm-parse
+          cargo test -p lob-replay --no-default-features --features wasm-codec
+
+      - name: WASM check (core, book, oms)
+        run: cargo check --target wasm32-unknown-unknown -p lob-core -p lob-book -p lob-oms
+
+      - name: WASM check (feed wasm-parse & replay wasm-codec)
+        run: |
+          cargo check --target wasm32-unknown-unknown -p lob-feed --no-default-features --features wasm-parse
+          cargo check --target wasm32-unknown-unknown -p lob-replay --no-default-features --features wasm-codec
+
+      - name: WASM clippy (lob-ui-gpui GPUI Web)
+        run: cargo clippy --target wasm32-unknown-unknown -p lob-ui-gpui -- -D warnings

@@ -1,0 +1,94 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/book",
+    "crates/feed",
+    "crates/oms",
+    "crates/replay",
+    "crates/bin-runner",
+    "crates/ui-gpui",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2"
+rtrb = "0.3"
+lob-core = { path = "crates/core" }
+lob-book = { path = "crates/book" }
+lob-feed = { path = "crates/feed" }
+lob-oms = { path = "crates/oms" }
+lob-replay = { path = "crates/replay" }
+rkyv = { version = "0.8", features = ["bytecheck"] }
+zstd = "0.13"
+ruzstd = "0.9"
+sha2 = "0.10"
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sonic-rs = "0.5"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "net",
+    "sync",
+] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+] }
+tracing = "0.1"
+
+[package]
+name = "lob-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+lob-core.workspace = true
+lob-book.workspace = true
+lob-feed.workspace = true
+lob-oms.workspace = true
+lob-replay.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+dhat = "0.3"
+criterion = { version = "0.5", features = ["html_reports"] }
+hdrhistogram = "7"
+
+[[bench]]
+name = "book_bench"
+harness = false
+
+[[bench]]
+name = "latency_hist"
+harness = false
+
+[[bench]]
+name = "tick_to_trade"
+harness = false
+
+[[bench]]
+name = "l3_bench"
+harness = false
+
+[[bench]]
+name = "parser_bench"
+harness = false
+
+[[bench]]
+name = "rdtsc_bench"
+harness = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

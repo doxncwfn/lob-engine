@@ -1,0 +1,4 @@
+/target
+/crates/ui-gpui/dist
+dhat-heap.json
+.DS_Store
