@@ -1,0 +1,25 @@
+[package]
+name = "lob-replay"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = ["zstd-codec"]
+zstd-codec = ["dep:zstd"]
+wasm-codec = ["dep:ruzstd"]
+
+[dependencies]
+lob-core.workspace = true
+lob-book.workspace = true
+lob-feed = { workspace = true, default-features = false }
+lob-oms.workspace = true
+rkyv.workspace = true
+zstd = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
+sha2.workspace = true
+thiserror.workspace = true
+
+[[example]]
+name = "gen_sample"
+required-features = ["zstd-codec"]

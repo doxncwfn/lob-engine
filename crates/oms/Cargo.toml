@@ -1,0 +1,9 @@
+[package]
+name = "lob-oms"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+lob-core.workspace = true
+thiserror.workspace = true
