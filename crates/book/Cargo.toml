@@ -1,0 +1,10 @@
+[package]
+name = "lob-book"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+lob-core.workspace = true
+rtrb.workspace = true
+thiserror.workspace = true
