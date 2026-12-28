@@ -1,0 +1,22 @@
+[package]
+name = "lob-runner"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lob-runner"
+path = "src/main.rs"
+
+[dependencies]
+lob-core.workspace = true
+lob-book.workspace = true
+lob-feed.workspace = true
+lob-oms.workspace = true
+lob-replay.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+hdrhistogram = "7"
+core_affinity = "0.8"
