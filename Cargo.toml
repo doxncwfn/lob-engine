@@ -7,6 +7,7 @@ members = [
     "crates/replay",
     "crates/bin-runner",
     "crates/ui-gpui",
+    "crates/vol",
 ]
 resolver = "3"
 
@@ -23,6 +24,7 @@ lob-book = { path = "crates/book" }
 lob-feed = { path = "crates/feed" }
 lob-oms = { path = "crates/oms" }
 lob-replay = { path = "crates/replay" }
+lob-vol = { path = "crates/vol" }
 rkyv = { version = "0.8", features = ["bytecheck"] }
 zstd = "0.13"
 ruzstd = "0.9"

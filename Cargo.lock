@@ -3089,9 +3089,19 @@ dependencies = [
  "lob-feed",
  "lob-oms",
  "lob-replay",
+ "lob-vol",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "lob-vol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
