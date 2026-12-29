@@ -23,28 +23,32 @@ pub struct BubblePoint {
     pub is_outlier: bool,
 }
 
-/// Aggregates visible trades into bounded `(slot, price_bin, is_buy)` bubbles and flags
-/// sweeps `>= 3×` median bubble size as outliers (zero `f64`).
+/// Aggregates visible trades into bounded `(slot, price_bin, is_buy)` bubbles matched
+/// exactly to `buckets` (`visible_candles()` start timestamps) and flags sweeps `>= 3×`
+/// median bubble size as outliers (zero `f64`).
 pub fn compute_visible_bubbles(
     trades: &VecDeque<RawTradeSample>,
-    visible_start_ns: u64,
+    buckets: &[u64],
     bucket_ns: u64,
-    visible_len: usize,
     price_bin_ticks: i64,
 ) -> Vec<BubblePoint> {
-    if visible_len == 0 || bucket_ns == 0 || trades.is_empty() {
+    if buckets.is_empty() || bucket_ns == 0 || trades.is_empty() {
         return Vec::new();
     }
+    let first_bucket = buckets[0];
+    let last_bucket = *buckets.last().unwrap();
+    let end_ts = last_bucket.saturating_add(bucket_ns);
     let bin = price_bin_ticks.max(1);
+    let start_idx = trades.partition_point(|t| t.ts_ns < first_bucket);
     let mut agg: BTreeMap<(usize, i64, bool), i64> = BTreeMap::new();
-    for t in trades {
-        if t.ts_ns < visible_start_ns {
-            continue;
+    for t in trades.range(start_idx..) {
+        if t.ts_ns >= end_ts {
+            break;
         }
-        let slot = ((t.ts_ns - visible_start_ns) / bucket_ns) as usize;
-        if slot >= visible_len {
+        let b_start = (t.ts_ns / bucket_ns) * bucket_ns;
+        let Ok(slot) = buckets.binary_search(&b_start) else {
             continue;
-        }
+        };
         let price_bin = (t.price / bin) * bin;
         let entry = agg.entry((slot, price_bin, t.is_buy)).or_insert(0);
         *entry = entry.saturating_add(t.qty);
@@ -451,10 +455,17 @@ mod tests {
                 is_buy: true,
             });
         }
-        let pts = compute_visible_bubbles(&trades, 1_000_000_000, 1_000_000_000, 4, 10);
+        let buckets = [1_000_000_000u64, 2_000_000_000, 3_000_000_000, 4_000_000_000];
+        let pts = compute_visible_bubbles(&trades, &buckets, 1_000_000_000, 10);
         assert_eq!(pts.len(), 4);
         assert!(pts.iter().find(|p| p.qty == 100).unwrap().is_outlier);
         assert!(!pts.iter().find(|p| p.qty == 5).unwrap().is_outlier);
+
+        // Verify sparse buckets (gap seconds without trades) still map to exact candle slot index.
+        let sparse_buckets = [1_000_000_000u64, 4_000_000_000];
+        let sparse_pts = compute_visible_bubbles(&trades, &sparse_buckets, 1_000_000_000, 10);
+        assert_eq!(sparse_pts.len(), 2);
+        assert_eq!(sparse_pts.iter().find(|p| p.qty == 100).unwrap().slot, 1);
     }
 
     #[test]

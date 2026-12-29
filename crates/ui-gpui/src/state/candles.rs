@@ -448,14 +448,14 @@ impl CandleAggregator {
 
     pub fn visible_bubbles(&self) -> Vec<BubblePoint> {
         let slice = self.visible_candles();
-        let Some(first) = slice.first() else {
+        if slice.is_empty() {
             return Vec::new();
-        };
+        }
+        let buckets: Vec<u64> = slice.iter().map(|c| c.bucket_start_ns).collect();
         compute_visible_bubbles(
             &self.raw_trades,
-            first.bucket_start_ns,
+            &buckets,
             self.timeframe.bucket_ns(),
-            slice.len(),
             self.footprint_bin_ticks,
         )
     }
