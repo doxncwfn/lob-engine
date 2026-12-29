@@ -3017,6 +3017,8 @@ dependencies = [
  "lob-feed",
  "lob-oms",
  "lob-replay",
+ "lob-strategy",
+ "lob-vol",
  "proptest",
 ]
 
@@ -3078,6 +3080,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lob-strategy"
+version = "0.1.0"
+dependencies = [
+ "lob-book",
+ "lob-core",
+ "lob-oms",
+ "lob-replay",
+ "lob-vol",
+]
+
+[[package]]
 name = "lob-ui-gpui"
 version = "0.1.0"
 dependencies = [
@@ -3089,6 +3102,7 @@ dependencies = [
  "lob-feed",
  "lob-oms",
  "lob-replay",
+ "lob-strategy",
  "lob-vol",
  "wasm-bindgen",
  "wasm-bindgen-futures",

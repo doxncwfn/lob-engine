@@ -8,6 +8,7 @@ members = [
     "crates/bin-runner",
     "crates/ui-gpui",
     "crates/vol",
+    "crates/strategy",
 ]
 resolver = "3"
 
@@ -25,6 +26,7 @@ lob-feed = { path = "crates/feed" }
 lob-oms = { path = "crates/oms" }
 lob-replay = { path = "crates/replay" }
 lob-vol = { path = "crates/vol" }
+lob-strategy = { path = "crates/strategy" }
 rkyv = { version = "0.8", features = ["bytecheck"] }
 zstd = "0.13"
 ruzstd = "0.9"
@@ -66,6 +68,8 @@ proptest = "1"
 dhat = "0.3"
 criterion = { version = "0.5", features = ["html_reports"] }
 hdrhistogram = "7"
+lob-strategy.workspace = true
+lob-vol.workspace = true
 
 [[bench]]
 name = "book_bench"
@@ -77,6 +81,10 @@ harness = false
 
 [[bench]]
 name = "tick_to_trade"
+harness = false
+
+[[bench]]
+name = "strategy_bench"
 harness = false
 
 [[bench]]
