@@ -39,8 +39,8 @@ jobs:
           cargo test -p lob-feed --no-default-features --features wasm-parse
           cargo test -p lob-replay --no-default-features --features wasm-codec
 
-      - name: WASM check (core, book, oms)
-        run: cargo check --target wasm32-unknown-unknown -p lob-core -p lob-book -p lob-oms
+      - name: WASM check (core, book, oms, vol)
+        run: cargo check --target wasm32-unknown-unknown -p lob-core -p lob-book -p lob-oms -p lob-vol
 
       - name: WASM check (feed wasm-parse & replay wasm-codec)
         run: |

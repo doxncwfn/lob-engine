@@ -1,7 +1,8 @@
 use crate::LobPlayground;
 use crate::state::fmt_fixed;
 use crate::views::{
-    ACCENT, BORDER, CARD, GREEN, GREEN_BG, MUTED, RED, RED_BG, TEXT, panel_card, pill,
+    ACCENT, BORDER, CARD, GREEN, GREEN_BG, MUTED, RED, RED_BG, TEXT, order_flow_charts,
+    panel_card, pill,
 };
 use crate::web_io::trigger_file_picker;
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
@@ -41,7 +42,7 @@ pub fn render_replay_tab(
             .w(px(140.0))
             .text_size(px(12.0))
             .text_color(rgb(MUTED))
-            .child("Δ_md feed latency:"),
+            .child("d_md feed latency:"),
     );
     for (id, label, us) in [
         ("md-0", "0 µs", 0u64),
@@ -62,7 +63,7 @@ pub fn render_replay_tab(
             .w(px(140.0))
             .text_size(px(12.0))
             .text_color(rgb(MUTED))
-            .child("Δ_ord order latency:"),
+            .child("d_ord order latency:"),
     );
     for (id, label, us) in [
         ("ord-0", "0 µs", 0u64),
@@ -248,6 +249,21 @@ pub fn render_replay_tab(
                     .child(format!("fills_hash (SHA-256) : {}", v.fills_hash_hex))
                     .child(format!("book_hash  (SHA-256) : {}", v.book_hash_hex)),
             )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(MUTED))
+                    .child(format!(
+                        "Order-Flow Replay · bars={} · net CVD={:+}",
+                        r.flow_candles.candles.len(),
+                        r.flow_candles.candles.back().map(|c| c.cum_delta).unwrap_or(0)
+                    )),
+            )
+            .child(order_flow_charts::render_cvd_panel(
+                r.flow_candles.visible_cvd(),
+                r.flow_candles.visible_count.max(1),
+                1.0,
+            ))
             .child(
                 div()
                     .text_size(px(11.0))

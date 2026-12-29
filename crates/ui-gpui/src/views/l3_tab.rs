@@ -75,7 +75,7 @@ pub fn render_l3_tab(view: &LobPlayground, cx: &mut Context<LobPlayground>) -> i
                         .w(px(44.0))
                         .text_size(px(10.0))
                         .text_color(rgb(MUTED))
-                        .child(format!("Σ{total_q}")),
+                        .child(format!("S:{total_q}")),
                 );
             let mut q_chips = div().flex_1().flex().flex_row().flex_wrap().gap(px(4.0));
             for (idx, &(oid, qty)) in orders.iter().enumerate() {

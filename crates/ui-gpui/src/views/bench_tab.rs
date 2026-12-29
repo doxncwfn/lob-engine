@@ -241,7 +241,7 @@ pub fn render_bench_tab(
                 .child("• Fixed-point only on hot path: Price(i64) ticks, Qty(i64) lots, i128 microprice/OBI/notional — zero f64 in core, book, oms, replay.")
                 .child("• Lock-free single-writer: Tokio + sonic-rs I/O thread (µs–ms) pushes 64B #[repr(C, align(64))] NormalizedEvent over rtrb SPSC → dedicated engine thread.")
                 .child("• Exact Binance USD-M Futures Sync FSM: buffer deltas → REST snapshot → discard u < lastUpdateId → align U <= id <= u → validate pu == prev_u.")
-                .child("• Deterministic Replay: LOBE0001 (rkyv 0.8 + zstd / pure-Rust ruzstd in WASM), conservative FIFO qty_ahead queue tracker, Δ_md/Δ_ord latency injection, SHA-256 verification.")
+                .child("• Deterministic Replay: LOBE0001 (rkyv 0.8 + zstd / pure-Rust ruzstd in WASM), conservative FIFO qty_ahead queue tracker, d_md/d_ord latency injection, SHA-256 verification.")
                 .child("• Correctness Gates: proptest (320 book cases + 256 OMS cases), feed_sync_e2e multi-thread tests, replay_determinism SHA-256 test, dhat 0-alloc release gate."),
         );
 
