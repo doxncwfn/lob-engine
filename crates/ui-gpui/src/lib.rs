@@ -1,23 +1,26 @@
+pub mod order_flow;
 pub mod state;
+pub mod vol_state;
 #[cfg(target_family = "wasm")]
 mod views;
 #[cfg(target_family = "wasm")]
 mod web_io;
 
 #[cfg(target_family = "wasm")]
-pub use wasm_app::LobPlayground;
+pub use wasm_app::{ChartAnimState, LobPlayground};
 
 #[cfg(target_family = "wasm")]
 mod wasm_app {
     use crate::state::{ActiveTab, AppState, L3Mode, TapeKind, VenueChoice};
-    use crate::views::{BG, TEXT, bench_tab, header, l3_tab, live_tab, replay_tab};
+    use crate::views::{BG, TEXT, bench_tab, header, l3_tab, live_tab, replay_tab, vol_tab};
     use crate::web_io::{
-        BrowserMsg, FeedHandle, SharedInbox, browser_now_ns, fetch_binance_snapshot,
-        install_file_drop_listener,
+        BrowserMsg, FeedHandle, SharedInbox, browser_now_ns, browser_now_unix_s,
+        fetch_binance_snapshot, fetch_deribit_options, install_file_drop_listener,
     };
     use gpui::{
         App, AppContext, Context, Render, Window, WindowOptions, div, prelude::*, px, rgb,
     };
+    use lob_book::L2Book;
     use lob_feed::{COINBASE_WS_URL, VenueAdapter, coinbase_full_subscribe};
     use std::borrow::Cow;
     use std::cell::RefCell;
@@ -26,12 +29,77 @@ mod wasm_app {
     use std::time::Duration;
     use wasm_bindgen::prelude::*;
 
-    const FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+    const FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf");
+
+    pub struct ChartAnimState {
+        pub initialized: bool,
+        pub view_min: f32,
+        pub view_max: f32,
+        pub last_frac: f32,
+        pub has_last_frac: bool,
+        pub y_auto: bool,
+        pub y_manual_min: f32,
+        pub y_manual_max: f32,
+        pub y_last_close: f32,
+        pub y_dragging: bool,
+        pub y_drag_last_y: f32,
+        pub x_dragging: bool,
+        pub x_drag_last_x: f32,
+        pub x_drag_last_y: f32,
+        pub x_drag_accum: f32,
+        pub depth_bid_fracs: [f32; 15],
+        pub depth_ask_fracs: [f32; 15],
+        pub depth_hover: Option<(bool, usize)>,
+        pub spark_obi_fracs: Vec<f32>,
+        pub vwap_alpha: f32,
+        pub sma7_alpha: f32,
+        pub ema14_alpha: f32,
+        pub bb20_alpha: f32,
+        pub ichi_alpha: f32,
+        pub rsi14_alpha: f32,
+        pub cvd_alpha: f32,
+    }
+
+    impl Default for ChartAnimState {
+        fn default() -> Self {
+            let ind = crate::state::IndicatorFlags::default();
+            Self {
+                initialized: false,
+                view_min: 0.0,
+                view_max: 100.0,
+                last_frac: 0.5,
+                has_last_frac: false,
+                y_auto: true,
+                y_manual_min: 0.0,
+                y_manual_max: 100.0,
+                y_last_close: 0.0,
+                y_dragging: false,
+                y_drag_last_y: 0.0,
+                x_dragging: false,
+                x_drag_last_x: 0.0,
+                x_drag_last_y: 0.0,
+                x_drag_accum: 0.0,
+                depth_bid_fracs: [0.0; 15],
+                depth_ask_fracs: [0.0; 15],
+                depth_hover: None,
+                spark_obi_fracs: Vec::new(),
+                vwap_alpha: if ind.vwap { 1.0 } else { 0.0 },
+                sma7_alpha: if ind.sma7 { 1.0 } else { 0.0 },
+                ema14_alpha: if ind.ema14 { 1.0 } else { 0.0 },
+                bb20_alpha: if ind.bb20 { 1.0 } else { 0.0 },
+                ichi_alpha: if ind.ichimoku { 1.0 } else { 0.0 },
+                rsi14_alpha: if ind.rsi14 { 1.0 } else { 0.0 },
+                cvd_alpha: if ind.cvd { 1.0 } else { 0.0 },
+            }
+        }
+    }
 
     pub struct LobPlayground {
         pub state: AppState,
         pub inbox: SharedInbox,
         feed: FeedHandle,
+        pub chart_anim: ChartAnimState,
+        vol_tick_div: u32,
     }
 
     impl LobPlayground {
@@ -59,13 +127,23 @@ mod wasm_app {
                 state: AppState::new(),
                 inbox,
                 feed: FeedHandle::default(),
+                chart_anim: ChartAnimState::default(),
+                vol_tick_div: 0,
             }
         }
 
         pub fn select_venue(&mut self, venue: VenueChoice, cx: &mut Context<Self>) {
+            if self.state.live.venue == venue {
+                return;
+            }
             self.feed.disconnect();
             self.inbox.borrow_mut().clear();
-            self.state.live.switch_venue(venue);
+            self.state.switch_venue(venue);
+            self.chart_anim.initialized = false;
+            self.chart_anim.y_auto = true;
+            self.chart_anim.has_last_frac = false;
+            self.chart_anim.y_dragging = false;
+            self.chart_anim.x_dragging = false;
             match venue {
                 VenueChoice::OfflineDemo => {}
                 VenueChoice::BinanceUsdm => {
@@ -99,6 +177,31 @@ mod wasm_app {
                     coinbase_full_subscribe("BTC-USD"),
                     Rc::clone(&self.inbox),
                 );
+            }
+            cx.notify();
+        }
+
+        pub fn fetch_deribit(&mut self, cx: &mut Context<Self>) {
+            fetch_deribit_options(
+                lob_vol::DERIBIT_BTC_OPTIONS_URL.to_owned(),
+                Rc::clone(&self.inbox),
+            );
+            cx.notify();
+        }
+
+        pub fn select_vol_mode(
+            &mut self,
+            mode: crate::vol_state::VolMode,
+            cx: &mut Context<Self>,
+        ) {
+            match mode {
+                crate::vol_state::VolMode::Mock => {
+                    self.state.vol_lab.load_mock();
+                }
+                crate::vol_state::VolMode::DeribitLive => {
+                    self.state.vol_lab.mode = crate::vol_state::VolMode::DeribitLive;
+                    self.fetch_deribit(cx);
+                }
             }
             cx.notify();
         }
@@ -137,8 +240,12 @@ mod wasm_app {
                             self.state.l3_lab.on_coinbase_ws_text(&txt);
                         }
                     }
+                    BrowserMsg::DeribitOptions(txt) => {
+                        self.state.vol_lab.on_deribit_json(&txt, browser_now_unix_s());
+                    }
                     BrowserMsg::NetError(err) => {
                         self.state.live.last_error = Some(err.clone());
+                        self.state.vol_lab.last_error = Some(err.clone());
                         self.state.live.push_tape(TapeKind::RiskReject, err);
                     }
                     BrowserMsg::FileLoaded { name, bytes } => {
@@ -154,6 +261,33 @@ mod wasm_app {
                 dirty = true;
             }
 
+            if self.state.active_tab == ActiveTab::VolGex {
+                self.vol_tick_div = self.vol_tick_div.wrapping_add(1);
+                if self.state.vol_lab.auto_orbit && !self.state.vol_lab.dragging {
+                    self.state.vol_lab.orbit_delta(0.8, 0.0);
+                    dirty = true;
+                }
+                let pdec = self.state.live.venue.price_decimals();
+                let live_spot = self
+                    .state
+                    .live
+                    .book
+                    .mid_price_x2()
+                    .map(|m2| (m2 as f64) / (2.0 * 10f64.powi(i32::from(pdec))));
+                if self.vol_tick_div.is_multiple_of(5) {
+                    self.state.vol_lab.tick_live(live_spot);
+                    dirty = true;
+                }
+                if self.state.vol_lab.mode == crate::vol_state::VolMode::DeribitLive
+                    && self.vol_tick_div.is_multiple_of(63)
+                {
+                    fetch_deribit_options(
+                        lob_vol::DERIBIT_BTC_OPTIONS_URL.to_owned(),
+                        Rc::clone(&self.inbox),
+                    );
+                }
+            }
+
             if dirty {
                 cx.notify();
             }
@@ -161,19 +295,20 @@ mod wasm_app {
     }
 
     impl Render for LobPlayground {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let body = match self.state.active_tab {
-                ActiveTab::LiveL2 => live_tab::render_live_tab(self, cx).into_any_element(),
+                ActiveTab::LiveL2 => live_tab::render_live_tab(self, window, cx).into_any_element(),
                 ActiveTab::Replay => replay_tab::render_replay_tab(self, cx).into_any_element(),
                 ActiveTab::L3Reconcile => l3_tab::render_l3_tab(self, cx).into_any_element(),
                 ActiveTab::Benchmarks => bench_tab::render_bench_tab(self, cx).into_any_element(),
+                ActiveTab::VolGex => vol_tab::render_vol_tab(self, cx).into_any_element(),
             };
 
             div()
                 .size_full()
                 .bg(rgb(BG))
                 .text_color(rgb(TEXT))
-                .font_family("JetBrains Mono")
+                .font_family("IBM Plex Mono")
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
