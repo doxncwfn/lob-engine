@@ -15,12 +15,18 @@ pub enum BrowserMsg {
     BinanceSnapshot(String),
     HyperliquidWs(String),
     CoinbaseWs(String),
+    DeribitOptions(String),
     NetError(String),
     FileLoaded { name: String, bytes: Vec<u8> },
 }
 
 #[cfg(target_family = "wasm")]
 pub type SharedInbox = Rc<RefCell<VecDeque<BrowserMsg>>>;
+
+#[cfg(target_family = "wasm")]
+pub fn browser_now_unix_s() -> u64 {
+    (js_sys::Date::now().max(0.0) / 1000.0) as u64
+}
 
 #[cfg(target_family = "wasm")]
 pub fn browser_now_ns() -> u64 {
@@ -304,6 +310,69 @@ pub fn fetch_binance_snapshot(url: String, inbox: SharedInbox) {
                 inbox
                     .borrow_mut()
                     .push_back(BrowserMsg::NetError(format!("snapshot read error: {e:?}")));
+            }
+        }
+    });
+}
+
+#[cfg(target_family = "wasm")]
+pub fn fetch_deribit_options(url: String, inbox: SharedInbox) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("GET");
+        opts.set_mode(web_sys::RequestMode::Cors);
+        let req = match web_sys::Request::new_with_str_and_init(&url, &opts) {
+            Ok(r) => r,
+            Err(e) => {
+                inbox
+                    .borrow_mut()
+                    .push_back(BrowserMsg::NetError(format!("Deribit req error: {e:?}")));
+                return;
+            }
+        };
+        let resp_val = match wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&req))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                inbox.borrow_mut().push_back(BrowserMsg::NetError(format!(
+                    "Deribit fetch blocked/failed ({e:?})"
+                )));
+                return;
+            }
+        };
+        let resp: web_sys::Response = resp_val.unchecked_into();
+        if !resp.ok() {
+            inbox.borrow_mut().push_back(BrowserMsg::NetError(format!(
+                "Deribit HTTP {}",
+                resp.status()
+            )));
+            return;
+        }
+        let text_promise = match resp.text() {
+            Ok(p) => p,
+            Err(e) => {
+                inbox
+                    .borrow_mut()
+                    .push_back(BrowserMsg::NetError(format!("Deribit body error: {e:?}")));
+                return;
+            }
+        };
+        match wasm_bindgen_futures::JsFuture::from(text_promise).await {
+            Ok(val) => {
+                if let Some(txt) = val.as_string() {
+                    inbox
+                        .borrow_mut()
+                        .push_back(BrowserMsg::DeribitOptions(txt));
+                }
+            }
+            Err(e) => {
+                inbox
+                    .borrow_mut()
+                    .push_back(BrowserMsg::NetError(format!("Deribit read error: {e:?}")));
             }
         }
     });
