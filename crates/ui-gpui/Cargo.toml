@@ -14,6 +14,7 @@ lob-oms.workspace = true
 lob-feed = { workspace = true, default-features = false, features = ["wasm-parse"] }
 lob-replay = { workspace = true, default-features = false, features = ["wasm-codec"] }
 lob-vol.workspace = true
+lob-strategy.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui = { version = "0.3.0", default-features = false }

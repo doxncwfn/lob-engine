@@ -1,5 +1,6 @@
 pub mod order_flow;
 pub mod state;
+pub mod strat_state;
 pub mod vol_state;
 #[cfg(target_family = "wasm")]
 mod views;
@@ -12,7 +13,7 @@ pub use wasm_app::{ChartAnimState, LobPlayground};
 #[cfg(target_family = "wasm")]
 mod wasm_app {
     use crate::state::{ActiveTab, AppState, L3Mode, TapeKind, VenueChoice};
-    use crate::views::{BG, TEXT, bench_tab, header, l3_tab, live_tab, replay_tab, vol_tab};
+    use crate::views::{BG, TEXT, bench_tab, header, l3_tab, live_tab, replay_tab, strategy_tab, vol_tab};
     use crate::web_io::{
         BrowserMsg, FeedHandle, SharedInbox, browser_now_ns, browser_now_unix_s,
         fetch_binance_snapshot, fetch_deribit_options, install_file_drop_listener,
@@ -261,6 +262,62 @@ mod wasm_app {
                 dirty = true;
             }
 
+            if self.state.strat_lab.live_running
+                && (self.state.active_tab == ActiveTab::StrategyLab || !dirty)
+            {
+                let pdec = self.state.live.venue.price_decimals();
+                let qdec = self.state.live.venue.qty_decimals();
+                let last_seq = self.state.strat_lab.last_seen_trade_seq;
+                // Drain ONLY newly arrived trades in oldest-to-newest FIFO order.
+                let new_trades: Vec<(lob_core::Side, i64, i64)> = self
+                    .state
+                    .live
+                    .recent_trades
+                    .iter()
+                    .rev()
+                    .filter(|t| t.seq > last_seq)
+                    .map(|t| (t.side, t.price, t.qty))
+                    .collect();
+                if let Some(newest) = self.state.live.recent_trades.front()
+                    && newest.seq > last_seq
+                {
+                    self.state.strat_lab.last_seen_trade_seq = newest.seq;
+                }
+                if self.state.active_tab == ActiveTab::StrategyLab {
+                    self.state.strat_lab.on_live_step(
+                        &self.state.live.book,
+                        &new_trades,
+                        &self.state.vol_lab.surface,
+                        pdec,
+                        qdec,
+                        now,
+                        browser_now_ns,
+                    );
+                    dirty = true;
+                } else {
+                    let atm_iv = self
+                        .state
+                        .vol_lab
+                        .surface
+                        .slices
+                        .first()
+                        .map(|s| s.atm_iv)
+                        .unwrap_or(0.55);
+                    let gex_long_gamma =
+                        self.state.vol_lab.surface.gex.regime == lob_vol::GexRegime::LongGamma;
+                    self.state.strat_lab.arena.on_step_trades(
+                        &self.state.live.book,
+                        &new_trades,
+                        atm_iv,
+                        gex_long_gamma,
+                        pdec,
+                        qdec,
+                        now,
+                        browser_now_ns,
+                    );
+                }
+            }
+
             if self.state.active_tab == ActiveTab::VolGex {
                 self.vol_tick_div = self.vol_tick_div.wrapping_add(1);
                 if self.state.vol_lab.auto_orbit && !self.state.vol_lab.dragging {
@@ -302,6 +359,9 @@ mod wasm_app {
                 ActiveTab::L3Reconcile => l3_tab::render_l3_tab(self, cx).into_any_element(),
                 ActiveTab::Benchmarks => bench_tab::render_bench_tab(self, cx).into_any_element(),
                 ActiveTab::VolGex => vol_tab::render_vol_tab(self, cx).into_any_element(),
+                ActiveTab::StrategyLab => {
+                    strategy_tab::render_strategy_tab(self, cx).into_any_element()
+                }
             };
 
             div()

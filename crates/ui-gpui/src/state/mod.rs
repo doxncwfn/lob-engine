@@ -79,6 +79,7 @@ pub enum ActiveTab {
     L3Reconcile,
     Benchmarks,
     VolGex,
+    StrategyLab,
 }
 
 
@@ -132,6 +133,8 @@ pub struct AppState {
     pub l3_lab: L3LabState,
     pub rec_lab: ReconcileLabState,
     pub vol_lab: crate::vol_state::VolLabState,
+    pub strat_lab: crate::strat_state::StratLabState,
+    strat_cache: [Option<crate::strat_state::StratLabState>; 3],
     pub bench_result: Option<WasmBenchResult>,
 }
 
@@ -151,6 +154,8 @@ impl AppState {
             l3_lab: L3LabState::new(),
             rec_lab: ReconcileLabState::new(),
             vol_lab: crate::vol_state::VolLabState::new(),
+            strat_lab: crate::strat_state::StratLabState::new(),
+            strat_cache: [None, None, None],
             bench_result: None,
         }
     }
@@ -167,6 +172,19 @@ impl AppState {
             .unwrap_or_else(|| LiveState::new(venue));
         let prev_live = std::mem::replace(&mut self.live, next_live);
         self.venue_cache[old_idx] = Some(prev_live);
+
+        let next_strat = self.strat_cache[venue.slot_idx()]
+            .take()
+            .unwrap_or_default();
+        let prev_strat = std::mem::replace(&mut self.strat_lab, next_strat);
+        self.strat_cache[old_idx] = Some(prev_strat);
+        self.strat_lab.last_seen_trade_seq = self
+            .live
+            .recent_trades
+            .front()
+            .map(|t| t.seq)
+            .unwrap_or(0);
+
         if venue == VenueChoice::BinanceUsdm {
             self.live.fsm = BinanceSyncFsm::new(SymbolId(1));
             self.live.pending_bids.clear();
@@ -253,6 +271,31 @@ mod tests {
         live.inject_demo_gap();
         assert_eq!(live.resync_count, prev_resync + 1);
         assert!(matches!(live.fsm.state(), SyncState::Synced { .. }));
+    }
+
+    #[test]
+    fn switch_venue_preserves_strat_lab_per_venue() {
+        let mut app = AppState::new();
+        for i in 0..8u64 {
+            app.live.tick_offline_demo();
+            app.strat_lab.on_live_step(
+                &app.live.book,
+                &[],
+                &app.vol_lab.surface,
+                2,
+                3,
+                (i + 1) * 80_000_000,
+                || 0,
+            );
+        }
+        let demo_bars = app.strat_lab.last_snapshot.lanes[0].stats.bars;
+        assert!(demo_bars > 0, "expected demo bars > 0");
+
+        app.switch_venue(VenueChoice::BinanceUsdm);
+        assert_eq!(app.strat_lab.last_snapshot.lanes[0].stats.bars, 0);
+
+        app.switch_venue(VenueChoice::OfflineDemo);
+        assert_eq!(app.strat_lab.last_snapshot.lanes[0].stats.bars, demo_bars);
     }
 
     #[test]
@@ -474,15 +517,15 @@ mod tests {
         }
         let msg_rate = tel.msg_per_sec_x10(3_000_000_000);
         let trd_rate = tel.trades_per_sec_x10(3_000_000_000);
-        assert!(msg_rate >= 40 && msg_rate <= 60);
-        assert!(trd_rate >= 20 && trd_rate <= 30);
+        assert!((40..=60).contains(&msg_rate));
+        assert!((20..=30).contains(&trd_rate));
 
         for b in 1..=100i64 {
             tel.record_spread_bps_x100(b * 10);
         }
         let (now, p50, p99) = tel.spread_stats_bps_x100();
         assert_eq!(now, 1_000);
-        assert!(p50 >= 500 && p50 <= 520);
+        assert!((500..=520).contains(&p50));
         assert_eq!(p99, 1_000);
         assert_eq!(fmt_bps_x100(-25), "-0.25bp");
         assert_eq!(fmt_bps_x100(120), "+1.20bp");

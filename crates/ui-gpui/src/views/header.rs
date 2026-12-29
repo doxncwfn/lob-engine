@@ -96,7 +96,13 @@ pub fn render_header(view: &LobPlayground, cx: &mut Context<LobPlayground>) -> i
                             ActiveTab::Benchmarks,
                             cx,
                         ))
-                        .child(tab_btn("tab-vol", "Vol & GEX", ActiveTab::VolGex, cx)),
+                        .child(tab_btn("tab-vol", "Vol & GEX", ActiveTab::VolGex, cx))
+                        .child(tab_btn(
+                            "tab-strat",
+                            "Strategy Lab",
+                            ActiveTab::StrategyLab,
+                            cx,
+                        )),
                 )
                 .child(
                     div()

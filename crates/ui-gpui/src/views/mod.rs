@@ -6,6 +6,7 @@ pub mod live;
 pub use live as live_tab;
 pub mod order_flow_charts;
 pub mod replay_tab;
+pub mod strategy_tab;
 pub mod vol;
 pub use vol as vol_tab;
 
