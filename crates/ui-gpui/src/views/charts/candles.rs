@@ -181,8 +181,8 @@ pub fn render_mini_candles(
         anim.initialized = has_data;
     } else {
         let eps = ((target_view_max - target_view_min) * 0.002).max(1.5);
-        needs_anim |= lerp_toward(&mut anim.view_min, target_view_min, 0.18, eps);
-        needs_anim |= lerp_toward(&mut anim.view_max, target_view_max, 0.18, eps);
+        needs_anim |= lerp_toward(&mut anim.view_min, target_view_min, 0.40, eps);
+        needs_anim |= lerp_toward(&mut anim.view_max, target_view_max, 0.40, eps);
     }
     let disp_min = anim.view_min;
     let disp_max = anim.view_max;
@@ -225,12 +225,8 @@ pub fn render_mini_candles(
     let last_candle = agg.candles.back().copied();
     let last_line_info = last_candle.map(|c| {
         let target_frac = ((disp_max - c.close as f32) / span).clamp(0.02, 0.98);
-        if !anim.has_last_frac {
-            anim.last_frac = target_frac;
-            anim.has_last_frac = true;
-        } else {
-            needs_anim |= lerp_toward(&mut anim.last_frac, target_frac, 0.18, 0.0008);
-        }
+        anim.last_frac = target_frac;
+        anim.has_last_frac = true;
         let bull = c.close >= c.open;
         (c.close, anim.last_frac, if bull { GREEN } else { RED })
     });
@@ -985,6 +981,7 @@ pub fn render_mini_candles(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(4.0))
                         .child(mode_bar)

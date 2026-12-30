@@ -220,6 +220,44 @@ pub fn render_bench_tab(
         )
         .child(wasm_body);
 
+    let strat_card = panel_card()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .text_size(px(12.0))
+                .child(
+                    div()
+                        .text_color(rgb(TEXT))
+                        .child("M10 Strategy Hot-Path vs Bottleneck Probes (Native M1 Max)"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(AMBER))
+                        .child("~13,000× slow-path separation"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(pill("A-S 23.6 ns", rgb(GREEN), rgb(GREEN_BG), rgb(GREEN)))
+                .child(pill("OFI 24.3 ns", rgb(GREEN), rgb(GREEN_BG), rgb(GREEN)))
+                .child(pill("OU 25.3 ns", rgb(GREEN), rgb(GREEN_BG), rgb(GREEN)))
+                .child(pill("B76G 48.4 ns", rgb(ACCENT), rgb(CARD), rgb(ACCENT)))
+                .child(pill("ICHI 90.2 ns", rgb(ACCENT), rgb(CARD), rgb(ACCENT)))
+                .child(pill("SVI Refit 310.2 µs", rgb(AMBER), rgb(CARD), rgb(AMBER)))
+                .child(pill("MC 2k 317.7 µs", rgb(AMBER), rgb(CARD), rgb(AMBER))),
+        );
+
     let arch_card = panel_card()
         .flex_1()
         .flex()
@@ -253,6 +291,7 @@ pub fn render_bench_tab(
         .flex_col()
         .gap(px(10.0))
         .child(native_card)
+        .child(strat_card)
         .child(wasm_card)
         .child(arch_card)
 }

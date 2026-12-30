@@ -181,5 +181,9 @@ mod tests {
         }
         let b76 = &s.last_snapshot.lanes[StrategyId::Black76GammaScalp.idx()];
         assert!(b76.stats.fills < 200, "b76 churned {} fills", b76.stats.fills);
+        assert!(
+            s.last_snapshot.lanes.iter().any(|l| l.stats.ic.is_some()),
+            "expected at least one strategy with non-flat IC on sample_capture.lobe"
+        );
     }
 }

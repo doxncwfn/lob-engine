@@ -108,11 +108,11 @@ mod wasm_app {
             let inbox: SharedInbox = Rc::new(RefCell::new(VecDeque::new()));
             install_file_drop_listener(Rc::clone(&inbox));
 
-            // 80ms UI refresh timer draining browser WS/fetch/drop inbox and ticking Demo Stream.
+            // 25ms UI refresh timer draining browser WS/fetch/drop inbox and ticking Demo Stream.
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(80))
+                        .timer(Duration::from_millis(25))
                         .await;
                     let keep = this.update(cx, |view, cx| {
                         view.on_tick(cx);
@@ -240,6 +240,10 @@ mod wasm_app {
                         if self.state.l3_lab.mode == L3Mode::LiveCoinbase {
                             self.state.l3_lab.on_coinbase_ws_text(&txt);
                         }
+                    }
+                    BrowserMsg::CoinbaseError(err) => {
+                        self.state.l3_lab.live_last_err = Some(err.clone());
+                        self.state.live.push_tape(TapeKind::RiskReject, err);
                     }
                     BrowserMsg::DeribitOptions(txt) => {
                         self.state.vol_lab.on_deribit_json(&txt, browser_now_unix_s());

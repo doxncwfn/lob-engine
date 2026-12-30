@@ -15,6 +15,7 @@ pub enum BrowserMsg {
     BinanceSnapshot(String),
     HyperliquidWs(String),
     CoinbaseWs(String),
+    CoinbaseError(String),
     DeribitOptions(String),
     NetError(String),
     FileLoaded { name: String, bytes: Vec<u8> },
@@ -85,7 +86,7 @@ impl FeedHandle {
         let ws = match web_sys::WebSocket::new(ws_url) {
             Ok(w) => w,
             Err(e) => {
-                inbox.borrow_mut().push_back(BrowserMsg::NetError(format!(
+                inbox.borrow_mut().push_back(BrowserMsg::CoinbaseError(format!(
                     "Coinbase L3 WS init failed: {e:?}"
                 )));
                 return;
@@ -110,7 +111,7 @@ impl FeedHandle {
         let on_error = Closure::<dyn FnMut(_)>::new(move |_ev: web_sys::Event| {
             err_inbox
                 .borrow_mut()
-                .push_back(BrowserMsg::NetError("Coinbase L3 WS error".to_owned()));
+                .push_back(BrowserMsg::CoinbaseError("Coinbase L3 WS error".to_owned()));
         });
         ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
 
