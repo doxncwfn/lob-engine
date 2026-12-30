@@ -10,6 +10,11 @@ use lob_oms::{ClOrdId, KillSwitch, Oms, OrderRequest, RiskConfig};
 use lob_replay::{
     ReplayConfig, ReplayEngine, RkyvZstdReader, RkyvZstdRecorder, SimpleMakerStrategy,
 };
+use lob_strategy::{
+    DEFAULT_MARKOUT_LABELS, FeeModel, MarkoutBucketSummary, ResearchConfig, SplitConfig,
+    StrategyArena, StrategyId, SweepTarget, run_latency_decay_sweep, run_markout_analysis,
+    run_parameter_sweep, summarize_capture,
+};
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,6 +79,170 @@ enum Command {
         #[arg(long, default_value_t = 100_000)]
         ops: usize,
     },
+    /// Evaluate all 5 strategies on a `.lobe` capture with native Instant timing.
+    EvalStrat {
+        input: PathBuf,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        maker_bps: f64,
+        #[arg(long, default_value_t = 4.0, allow_hyphen_values = true)]
+        taker_bps: f64,
+        #[arg(long, default_value_t = 10)]
+        horizon: usize,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 3)]
+        qty_decimals: u8,
+    },
+    /// Compute post-fill markout & adverse selection decomposition on a `.lobe` capture.
+    Markout {
+        input: PathBuf,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        maker_bps: f64,
+        #[arg(long, default_value_t = 4.0, allow_hyphen_values = true)]
+        taker_bps: f64,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 3)]
+        qty_decimals: u8,
+        #[arg(long, default_value_t = 0)]
+        md_latency_us: u64,
+        #[arg(long, default_value_t = 0)]
+        order_latency_us: u64,
+    },
+    /// Sweep symmetric (Δ_md, Δ_ord) latencies across a `.lobe` capture.
+    LatencyDecay {
+        input: PathBuf,
+        #[arg(long, default_value = "0,100,500,1000,5000,20000,50000")]
+        latencies_us: String,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        maker_bps: f64,
+        #[arg(long, default_value_t = 4.0, allow_hyphen_values = true)]
+        taker_bps: f64,
+        #[arg(long, default_value = "all")]
+        strategy: String,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 3)]
+        qty_decimals: u8,
+    },
+    /// Parallel parameter sweep with purged/embargoed CSCV PBO & multi-trial DSR(K).
+    Sweep {
+        input: PathBuf,
+        #[arg(long, default_value = "all")]
+        strategy: String,
+        #[arg(long, default_value_t = 8)]
+        blocks: usize,
+        #[arg(long, default_value_t = 200)]
+        embargo_events: usize,
+        #[arg(long, default_value_t = 10)]
+        purge_bars: usize,
+        #[arg(long, default_value_t = 0)]
+        purge_ms: u64,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        maker_bps: f64,
+        #[arg(long, default_value_t = 4.0, allow_hyphen_values = true)]
+        taker_bps: f64,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 3)]
+        qty_decimals: u8,
+        #[arg(long, default_value_t = 0)]
+        md_latency_us: u64,
+        #[arg(long, default_value_t = 0)]
+        order_latency_us: u64,
+    },
+}
+
+#[inline]
+fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 0.005 { 0.0 } else { v }
+}
+
+#[inline]
+fn clean_zero_3(v: f64) -> f64 {
+    if v.abs() < 0.0005 { 0.0 } else { v }
+}
+
+#[inline]
+fn clean_zero_4(v: f64) -> f64 {
+    if v.abs() < 0.00005 { 0.0 } else { v }
+}
+
+fn print_markout_bucket(bucket_name: &str, bucket: &MarkoutBucketSummary) {
+    if bucket.fills == 0 {
+        println!("  {bucket_name:<5} | fills=0");
+        return;
+    }
+    for (h, label) in DEFAULT_MARKOUT_LABELS.iter().enumerate() {
+        let st = &bucket.horizons[h];
+        if st.resolved_fills == 0 {
+            println!(
+                "  {bucket_name:<5} | {label:>6} | res=0/{:<4} | SC={:+6.2}bp (${:+8.2}) | AdvSel=   n/a | Markout=   n/a | Net=   n/a",
+                bucket.fills,
+                clean_zero(bucket.all_fills_spread_capture_bps),
+                clean_zero(bucket.all_fills_spread_capture_usd)
+            );
+        } else {
+            println!(
+                "  {bucket_name:<5} | {label:>6} | res={:>4}/{:<4} | SC={:+6.2}bp (${:+8.2}) | AdvSel={:+6.2}bp (${:+8.2}) | Markout={:+6.2}bp (${:+8.2}) | Net={:+6.2}bp",
+                st.resolved_fills,
+                bucket.fills,
+                clean_zero(st.spread_capture_bps),
+                clean_zero(st.spread_capture_usd),
+                clean_zero(st.adverse_selection_bps),
+                clean_zero(st.adverse_selection_usd),
+                clean_zero(st.markout_pnl_bps),
+                clean_zero(st.markout_pnl_usd),
+                clean_zero(st.net_markout_bps)
+            );
+        }
+    }
+}
+
+fn parse_strategy_filter(spec: &str) -> Vec<StrategyId> {
+    match spec.to_ascii_lowercase().as_str() {
+        "all" => StrategyId::ALL.to_vec(),
+        "ofi" => vec![StrategyId::OfiMicro],
+        "as" | "avellaneda" => vec![StrategyId::AvellanedaStoikov],
+        "ichi" | "ichimoku" => vec![StrategyId::IchimokuGex],
+        "b76" | "gamma" => vec![StrategyId::Black76GammaScalp],
+        "kalman" | "ou" => vec![StrategyId::KalmanOu],
+        other => {
+            eprintln!("error: unknown --strategy '{other}' (expected ofi|as|ichi|b76|kalman|all)");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn parse_sweep_target(spec: &str) -> SweepTarget {
+    match spec.to_ascii_lowercase().as_str() {
+        "ofi" => SweepTarget::Ofi,
+        "as" | "avellaneda" => SweepTarget::AvellanedaStoikov,
+        "kalman" | "ou" => SweepTarget::Kalman,
+        "all" => SweepTarget::All,
+        other => {
+            eprintln!("error: unknown --strategy value '{other}' (expected ofi|as|kalman|all)");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn parse_latencies_us(spec: &str) -> Vec<u64> {
+    let mut vals = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match part.parse::<u64>() {
+            Ok(v) => vals.push(v),
+            Err(_) => {
+                eprintln!("error: invalid u64 '{part}' in --latencies-us");
+                std::process::exit(2);
+            }
+        }
+    }
+    if vals.is_empty() {
+        eprintln!("error: --latencies-us must contain at least one value");
+        std::process::exit(2);
+    }
+    vals
 }
 
 fn hex(bytes: &[u8; 32]) -> String {
@@ -342,6 +511,398 @@ async fn main() {
                 "ws_frames={} resyncs={} events={} bb={bb:?} ba={ba:?} obi_ppm={obi}",
                 io_stats.ws_frames, io_stats.resyncs, eng_stats.events_processed
             );
+        }
+        Command::EvalStrat {
+            input,
+            maker_bps,
+            taker_bps,
+            horizon,
+            price_decimals,
+            qty_decimals,
+        } => {
+            let reader = RkyvZstdReader::open(&input).expect("open capture");
+            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let mut arena = StrategyArena::new(
+                FeeModel {
+                    maker_bps,
+                    taker_bps,
+                },
+                horizon,
+            );
+            let mut book = FlatBook::<5>::with_window(32_768);
+            let mut snap_bids = Vec::with_capacity(128);
+            let mut snap_asks = Vec::with_capacity(128);
+            let mut step_counter = 0u64;
+            let mut step_hist = Histogram::<u64>::new(3).unwrap();
+            let t_all = Instant::now();
+
+            for ev in &events {
+                match ev.kind {
+                    lob_core::EventKind::BookReset => {
+                        book.clear();
+                        snap_bids.clear();
+                        snap_asks.clear();
+                    }
+                    lob_core::EventKind::SnapshotLevel => match ev.side {
+                        Side::Bid => snap_bids.push((ev.price, ev.qty)),
+                        Side::Ask => snap_asks.push((ev.price, ev.qty)),
+                    },
+                    lob_core::EventKind::SnapshotEnd => {
+                        let _ = book.apply_snapshot(&snap_bids, &snap_asks, ev.seq);
+                        snap_bids.clear();
+                        snap_asks.clear();
+                    }
+                    lob_core::EventKind::BookDelta => {
+                        let _ = book.apply_delta(ev.side, ev.price, ev.qty);
+                        step_counter += 1;
+                        if step_counter.is_multiple_of(4) {
+                            let t0 = Instant::now();
+                            arena.on_step(
+                                &book,
+                                None,
+                                0.58,
+                                false,
+                                price_decimals,
+                                qty_decimals,
+                                ev.ts_recv_ns,
+                                || t_all.elapsed().as_nanos() as u64,
+                            );
+                            let _ = step_hist.record(t0.elapsed().as_nanos() as u64);
+                        }
+                    }
+                    lob_core::EventKind::Trade => {
+                        let t0 = Instant::now();
+                        arena.on_step(
+                            &book,
+                            Some((ev.side, ev.price.0, ev.qty.0)),
+                            0.58,
+                            false,
+                            price_decimals,
+                            qty_decimals,
+                            ev.ts_recv_ns,
+                            || t_all.elapsed().as_nanos() as u64,
+                        );
+                        let _ = step_hist.record(t0.elapsed().as_nanos() as u64);
+                    }
+                    lob_core::EventKind::Heartbeat => {}
+                }
+            }
+
+            let snap = arena.snapshot();
+            println!(
+                "events={} total_ms={:.2} arena_step p50={}ns p99={}ns fees={:.1}/{:.1}bp h={}b",
+                events.len(),
+                t_all.elapsed().as_secs_f64() * 1000.0,
+                step_hist.value_at_quantile(0.50),
+                step_hist.value_at_quantile(0.99),
+                maker_bps,
+                taker_bps,
+                horizon
+            );
+            println!(
+                "{:<18} | {:>7} | {:>9} | {:>8} | {:>8} | {:>6} | {:>7} | {:>11} | {:>8} | {:>6} | {:>11}",
+                "Strategy",
+                "Pos",
+                "Net PnL",
+                "Fees",
+                "MDD",
+                "Maker%",
+                "NW t",
+                "IC/ICIR",
+                "SR(1D)",
+                "DSR",
+                "ewma/max ns"
+            );
+            println!("{}", "-".repeat(126));
+            for lane in &snap.lanes {
+                let st = &lane.stats;
+                let nw = st
+                    .nw_t_stat
+                    .map(|v| format!("{v:+.2}"))
+                    .unwrap_or_else(|| format!("T{}/60", st.bars));
+                let ic = match (st.ic, st.icir) {
+                    (Some(c), Some(ir)) => format!("{c:+.2}/{ir:+.1}"),
+                    (Some(c), None) => format!("{c:+.2}/-"),
+                    _ if st.ic_samples >= 30 => "flat".to_owned(),
+                    _ => format!("n{}/30", st.ic_samples),
+                };
+                let sr = st
+                    .sr_1d
+                    .map(|v| format!("{v:+.2}"))
+                    .unwrap_or_else(|| "-".to_owned());
+                let dsr = st
+                    .dsr_prob
+                    .map(|p| format!("{:.1}%", p * 100.0))
+                    .unwrap_or_else(|| format!("T{}/120", st.bars));
+                println!(
+                    "{:<18} | {:>+7.3} | {:>+9.2} | {:>8.2} | {:>8.2} | {:>5.0}% | {:>7} | {:>11} | {:>8} | {:>6} | {:>5.0}/{:<5}",
+                    lane.id.label(),
+                    st.position_btc,
+                    st.net_pnl_usd,
+                    st.fees_usd,
+                    st.max_drawdown_usd,
+                    st.maker_pct,
+                    nw,
+                    ic,
+                    sr,
+                    dsr,
+                    lane.ewma_compute_ns,
+                    lane.max_compute_ns
+                );
+            }
+        }
+        Command::Markout {
+            input,
+            maker_bps,
+            taker_bps,
+            price_decimals,
+            qty_decimals,
+            md_latency_us,
+            order_latency_us,
+        } => {
+            let reader = RkyvZstdReader::open(&input).expect("open capture");
+            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let cfg = ResearchConfig {
+                fees: FeeModel {
+                    maker_bps,
+                    taker_bps,
+                },
+                price_decimals,
+                qty_decimals,
+                md_latency_ns: md_latency_us.saturating_mul(1_000),
+                order_latency_ns: order_latency_us.saturating_mul(1_000),
+                ..ResearchConfig::default()
+            };
+            let reports = run_markout_analysis(&events, &cfg);
+            let meta = summarize_capture(&events, price_decimals);
+            println!(
+                "events={} duration={:.2}s trades={} deltas={} snapshots={} spread_bps={:.3}/{:.3} (mean/med) rvol_ann={:.2}% fees={:.1}/{:.1}bp md_lat={}us ord_lat={}us",
+                meta.events,
+                meta.duration_s,
+                meta.trades,
+                meta.book_deltas,
+                meta.snapshots,
+                meta.mean_spread_bps,
+                meta.median_spread_bps,
+                meta.realized_vol_ann_pct,
+                maker_bps,
+                taker_bps,
+                md_latency_us,
+                order_latency_us
+            );
+            for rep in &reports {
+                println!(
+                    "\n[{}] fills={} maker={:.1}% gross=${:+.2} fees=${:.2} net=${:+.2}",
+                    rep.label,
+                    rep.stats.fills,
+                    rep.stats.maker_pct,
+                    rep.stats.gross_pnl_usd,
+                    rep.stats.fees_usd,
+                    rep.stats.net_pnl_usd
+                );
+                print_markout_bucket("All", &rep.markout.all);
+                print_markout_bucket("Maker", &rep.markout.maker);
+                print_markout_bucket("Taker", &rep.markout.taker);
+            }
+        }
+        Command::LatencyDecay {
+            input,
+            latencies_us,
+            maker_bps,
+            taker_bps,
+            strategy,
+            price_decimals,
+            qty_decimals,
+        } => {
+            let reader = RkyvZstdReader::open(&input).expect("open capture");
+            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let strategies = parse_strategy_filter(&strategy);
+            let lats = parse_latencies_us(&latencies_us);
+            let base_cfg = ResearchConfig {
+                fees: FeeModel {
+                    maker_bps,
+                    taker_bps,
+                },
+                price_decimals,
+                qty_decimals,
+                ..ResearchConfig::default()
+            };
+            let series = run_latency_decay_sweep(&events, &strategies, &lats, &base_cfg);
+            println!(
+                "events={} fees={:.1}/{:.1}bp latencies_us={:?}",
+                events.len(),
+                maker_bps,
+                taker_bps,
+                lats
+            );
+            for s in &series {
+                println!("\n[{}]", s.label);
+                println!(
+                    "{:>12} | {:>5} | {:>6} | {:>9} | {:>9} | {:>15} | {:>15} | {:>6} | {:>6} | {:>8}",
+                    "Latency (µs)",
+                    "Fills",
+                    "Maker%",
+                    "Gross PnL",
+                    "Net PnL",
+                    "Spread Cap (bp)",
+                    "AdvSel +1s (bp)",
+                    "IC",
+                    "NW t",
+                    "SR(1D)"
+                );
+                println!("{}", "-".repeat(118));
+                for row in &s.rows {
+                    let adv = row
+                        .adv_sel_1s_bps
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let ic = row
+                        .ic
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let nw = row
+                        .nw_t
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let sr = row
+                        .sr_1d
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    println!(
+                        "{:>12} | {:>5} | {:>5.1}% | {:>+9.2} | {:>+9.2} | {:>+15.2} | {:>15} | {:>6} | {:>6} | {:>8}",
+                        row.latency_us,
+                        row.fills,
+                        row.maker_pct,
+                        clean_zero(row.gross_pnl_usd),
+                        clean_zero(row.net_pnl_usd),
+                        clean_zero(row.spread_capture_bps),
+                        adv,
+                        ic,
+                        nw,
+                        sr
+                    );
+                }
+            }
+        }
+        Command::Sweep {
+            input,
+            strategy,
+            blocks,
+            embargo_events,
+            purge_bars,
+            purge_ms,
+            maker_bps,
+            taker_bps,
+            price_decimals,
+            qty_decimals,
+            md_latency_us,
+            order_latency_us,
+        } => {
+            if blocks < 4 || !blocks.is_multiple_of(2) {
+                eprintln!("error: --blocks must be an even integer >= 4 (got {blocks})");
+                std::process::exit(2);
+            }
+            let reader = RkyvZstdReader::open(&input).expect("open capture");
+            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let target = parse_sweep_target(&strategy);
+            let research_cfg = ResearchConfig {
+                fees: FeeModel {
+                    maker_bps,
+                    taker_bps,
+                },
+                price_decimals,
+                qty_decimals,
+                md_latency_ns: md_latency_us.saturating_mul(1_000),
+                order_latency_ns: order_latency_us.saturating_mul(1_000),
+                ..ResearchConfig::default()
+            };
+            let split_cfg = SplitConfig {
+                n_blocks: blocks,
+                purge_bars,
+                purge_ns: purge_ms.saturating_mul(1_000_000),
+                embargo_events,
+            };
+            let rep = run_parameter_sweep(&events, target, &research_cfg, split_cfg);
+            let c = &rep.cscv;
+            println!(
+                "events={} strategy={} K={} S={} splits={}/{} purge_bars={} purge_ms={} embargo_events={} fees={:.1}/{:.1}bp lat={}/{}us",
+                events.len(),
+                strategy,
+                rep.k_trials,
+                c.n_blocks,
+                c.valid_splits,
+                c.n_splits,
+                purge_bars,
+                purge_ms,
+                embargo_events,
+                maker_bps,
+                taker_bps,
+                md_latency_us,
+                order_latency_us
+            );
+            let wf_sel = c
+                .wf_selected_oos_sr
+                .map(|v| format!("{:+.3}", clean_zero_3(v)))
+                .unwrap_or_else(|| "n/a".to_owned());
+            if c.valid_splits == 0 {
+                println!(
+                    "V[SR]={:.6} SR_0(K)={:+.4} PBO=n/a P(OOS<0)=n/a med_logit=n/a med_IS_SR=n/a med_OOS_SR=n/a med_deg=n/a wf_sel_OOS_SR={wf_sel}",
+                    rep.dsr.sr_var,
+                    clean_zero_4(rep.dsr.sr_benchmark),
+                );
+            } else {
+                println!(
+                    "V[SR]={:.6} SR_0(K)={:+.4} PBO={:.1}% P(OOS<0)={:.1}% med_logit={:+.3} med_IS_SR={:+.3} med_OOS_SR={:+.3} med_deg={:+.3} wf_sel_OOS_SR={wf_sel}",
+                    rep.dsr.sr_var,
+                    clean_zero_4(rep.dsr.sr_benchmark),
+                    c.pbo * 100.0,
+                    c.prob_oos_loss * 100.0,
+                    clean_zero_3(c.median_logit),
+                    clean_zero_3(c.median_is_sr),
+                    clean_zero_3(c.median_oos_sr),
+                    clean_zero_3(c.median_sr_degradation)
+                );
+            }
+            println!(
+                "\n{:>4} | {:<32} | {:>5} | {:>9} | {:>7} | {:>7} | {:>7} | {:>6} | {:>7}",
+                "Rank",
+                "Config",
+                "Fills",
+                "Net PnL",
+                "IS SR",
+                "OOS SR",
+                "WF OOS",
+                "NW t",
+                "DSR(K)"
+            );
+            println!("{}", "-".repeat(114));
+            for (rank, t) in rep.ranked_trials.iter().take(5).enumerate() {
+                let oos = if c.valid_splits == 0 {
+                    "n/a".to_owned()
+                } else {
+                    format!("{:+.3}", clean_zero_3(t.cscv_oos_sr))
+                };
+                let wf = t
+                    .wf_oos_sr
+                    .map(|v| format!("{:+.3}", clean_zero_3(v)))
+                    .unwrap_or_else(|| "n/a".to_owned());
+                let nw = t
+                    .nw_t
+                    .map(|v| format!("{:+.2}", clean_zero(v)))
+                    .unwrap_or_else(|| "n/a".to_owned());
+                println!(
+                    "{:>4} | {:<32} | {:>5} | {:>+9.2} | {:>+7.3} | {:>7} | {:>7} | {:>6} | {:>6.1}%",
+                    rank + 1,
+                    t.label,
+                    t.fills,
+                    clean_zero(t.net_pnl_usd),
+                    clean_zero_3(t.is_sr_bar),
+                    oos,
+                    wf,
+                    nw,
+                    t.dsr_k * 100.0
+                );
+            }
         }
     }
 }

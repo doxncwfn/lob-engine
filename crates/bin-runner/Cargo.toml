@@ -14,6 +14,7 @@ lob-book.workspace = true
 lob-feed.workspace = true
 lob-oms.workspace = true
 lob-replay.workspace = true
+lob-strategy = { workspace = true, features = ["parallel"] }
 clap.workspace = true
 tokio.workspace = true
 tracing.workspace = true
