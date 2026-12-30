@@ -46,9 +46,11 @@ Browser WASM Playground (crates/ui-gpui, GPUI 0.3.0 WebGPU/WebGL2)
 | `crates/feed` | `BinanceUsdmAdapter`, `BinanceSyncFsm` (`U/u/pu`), `HyperliquidAdapter`, **`coinbase`** (`full` L3 WS), **`itch`** (zero-copy ITCH 5.0 subset), **`fast_scan`** (zero-alloc Binance byte-slice scanner) |
 | `crates/oms` | `OrderState` FSM, fixed-capacity `Oms` (cached `O(1)` own BBO), inline `RiskGate`, **`ExecutionReconciler`** (reconnect FSM), atomic `KillSwitch` |
 | `crates/replay` | `LOBE0001` chunked `rkyv 0.8 + zstd` (`ruzstd` in WASM), conservative FIFO `QueueFillSim`, `ReplayEngine`, SHA-256 hashes |
-| `crates/bin-runner` | `lob-runner` CLI: `record \| replay \| live-paper \| bench` (with optional `--pin-core`) |
-| `crates/ui-gpui` | Pure-WASM GPUI Web 4-tab playground (`Live L2 & Paper OMS`, `Deterministic Replay`, `L3 & Reconcile` with ITCH 5.0 + live Coinbase `full` WS, `Benchmarks & Arch`) + Cloudflare Pages `_headers` |
-| `benches/` | `book_bench`, `l3_bench`, `parser_bench` (Criterion); `latency_hist`, `tick_to_trade`, `rdtsc_bench` (HdrHistogram / `x86_64` `lfence+rdtsc`) |
+| `crates/bin-runner` | `lob-runner` CLI: `record \| replay \| live-paper \| eval-strat \| markout \| latency-decay \| sweep \| bench` (with optional `--pin-core`) |
+| `crates/vol` | `lob-vol`: Black-76 pricing/Greeks/IV solver, Deribit options chain parser, GEX Flip/Wall aggregator, SVI smile fit + butterfly/calendar no-arb checks |
+| `crates/strategy` | `lob-strategy`: 5 deterministic strategies (`OFI / Microprice`, `Avellaneda-Stoikov`, `Ichimoku + GEX`, `Black-76 Gamma`, `Kalman / OU MR`), `StatsEngine` (`Net PnL`, `IC/ICIR`, `NW t`, `SR 1D`, `DSR`), `markout` decomposition, dual-book `latency-decay`, purged/embargoed `CSCV PBO` & multi-trial `DSR(K)` (`rayon` behind optional `parallel` feature) |
+| `crates/ui-gpui` | Pure-WASM GPUI Web 6-tab playground (`Live L2 & Paper OMS`, `Deterministic Replay`, `L3 & Reconcile`, `Benchmarks & Arch`, `Vol & GEX`, `Strategy Lab`) + Cloudflare Pages `_headers` |
+| `benches/` | `book_bench`, `l3_bench`, `parser_bench`, `strategy_bench` (Criterion); `latency_hist`, `tick_to_trade`, `rdtsc_bench` (HdrHistogram / `x86_64` `lfence+rdtsc`) |
 | `tests/` | `proptest` invariants (`book`, `l3`, `oms`, `reconcile`), `feed_sync_e2e`, `replay_determinism`, 3× `dhat` `zero_alloc*` gates |
 
 ---
@@ -106,6 +108,18 @@ Browser WASM Playground (crates/ui-gpui, GPUI 0.3.0 WebGPU/WebGL2)
 - `tests/zero_alloc_l3.rs` (`100k` mixed L3 add/modify/execute/cancel/`qty_ahead` ops): **`0 blocks / 0 bytes`**
 - `tests/zero_alloc_parsers.rs` (`50k` ITCH add+delete + `50k` Binance depth + `50k` aggTrade): **`0 blocks / 0 bytes`**
 
+### Criterion: Strategy Hot-Path vs Bottleneck Probes (`strategy_bench`)
+
+| Benchmark | Median Time | Category |
+| --- | ---: | --- |
+| `avellaneda_stoikov` (Itô/HJB MM) | **`23.6 ns/tick`** | Hot path |
+| `ofi_micro` (Cont–Kukanov–Stoikov) | **`24.3 ns/tick`** | Hot path |
+| `kalman_ou` (2-state Kalman/OU MR) | **`25.3 ns/tick`** | Hot path |
+| `black76_gamma_scalp` (price + Greeks + Itô) | **`48.4 ns/tick`** | Hot path |
+| `ichimoku_gex` (rolling Kumo + GEX gate) | **`90.2 ns/tick`** | Hot path |
+| `inline_svi_refit` (full-chain SVI build) | `310.2 µs/tick` | Slow path (~13,000× slower) |
+| `monte_carlo_2000` (Euler–Maruyama GBM) | `317.7 µs/tick` | Stress probe (~13,400× slower) |
+
 ### Single-Op Harness (`rdtsc_bench`)
 
 - Uses serialized `lfence + _rdtsc()` on `x86_64` (calibrated against `Instant`).
@@ -155,9 +169,17 @@ cargo run --release -p lob-runner -- bench --ops 100000
 cargo run --release -p lob-runner -- live-paper --venue binance --symbol BTCUSDT --seconds 10 --pin-core 0
 
 # Record & deterministically replay an rkyv + zstd tick log
-cargo run --release -p lob-runner -- record --venue binance --symbol BTCUSDT --out capture.lobe --seconds 15
+cargo run --release -p lob-runner -- record --venue binance --symbol BTCUSDT --out capture.lobe --seconds 900
 cargo run --release -p lob-runner -- replay --input capture.lobe --md-latency-ns 500000 --order-latency-ns 200000
+
+# Microstructure research pipeline (see docs/research_note.md)
+cargo run --release -p lob-runner -- eval-strat capture.lobe --maker-bps 0.0 --taker-bps 4.0
+cargo run --release -p lob-runner -- markout capture.lobe --maker-bps 0.0 --taker-bps 4.0
+cargo run --release -p lob-runner -- latency-decay capture.lobe --latencies-us 0,100,500,1000,5000,20000,50000
+cargo run --release -p lob-runner -- sweep capture.lobe --strategy all --blocks 8 --embargo-events 200
 ```
+
+See [docs/research_note.md](docs/research_note.md) for the reproducible 15-minute live Binance USD-M `BTCUSDT` microstructure report (markout, adverse selection, latency decay, CSCV `PBO`, and multi-trial `DSR(K)`).
 
 ### Pure-WASM GPUI Web Playground (Cloudflare Pages Ready)
 
