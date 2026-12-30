@@ -81,20 +81,27 @@ pub fn greeks_b76(
     if forward <= 0.0 || strike <= 0.0 || t_years <= 0.0 || vol <= 0.0 || df <= 0.0 {
         return Greeks::default();
     }
-    let (d1, _d2, sqrt_t) = d1_d2(forward, strike, t_years, vol);
+    let (d1, d2, sqrt_t) = d1_d2(forward, strike, t_years, vol);
     let pdf = norm_pdf(d1);
-    let delta = match kind {
-        OptionKind::Call => df * norm_cdf(d1),
-        OptionKind::Put => -df * norm_cdf(-d1),
+    let (delta, price) = match kind {
+        OptionKind::Call => (
+            df * norm_cdf(d1),
+            df * (forward * norm_cdf(d1) - strike * norm_cdf(d2)),
+        ),
+        OptionKind::Put => (
+            -df * norm_cdf(-d1),
+            df * (strike * norm_cdf(-d2) - forward * norm_cdf(-d1)),
+        ),
     };
     let gamma = (df * pdf) / (forward * vol * sqrt_t);
     let vega = df * forward * pdf * sqrt_t;
-    let theta_base = -(df * forward * pdf * vol) / (2.0 * sqrt_t);
+    let r = -df.ln() / t_years;
+    let theta = -(df * forward * pdf * vol) / (2.0 * sqrt_t) + r * price;
     Greeks {
         delta,
         gamma,
         vega,
-        theta: theta_base,
+        theta,
     }
 }
 
@@ -230,5 +237,49 @@ mod tests {
             implied_vol_b76(OptionKind::Call, 100.0, 90.0, 0.25, 1.0, 105.0),
             None
         );
+    }
+
+    #[test]
+    fn greeks_match_finite_differences_with_nonzero_rate() {
+        let f = 95_000.0;
+        let k = 90_000.0;
+        let t: f64 = 90.0 / 365.0;
+        let vol: f64 = 0.60;
+        let r: f64 = 0.05;
+        let df = (-r * t).exp();
+
+        for kind in [OptionKind::Call, OptionKind::Put] {
+            let g = greeks_b76(kind, f, k, t, vol, df);
+
+            let eps_f = 1.0;
+            let p_up = price_b76(kind, f + eps_f, k, t, vol, df);
+            let p_dn = price_b76(kind, f - eps_f, k, t, vol, df);
+            let p_0 = price_b76(kind, f, k, t, vol, df);
+            let fd_delta = (p_up - p_dn) / (2.0 * eps_f);
+            let fd_gamma = (p_up - 2.0 * p_0 + p_dn) / (eps_f * eps_f);
+            assert!((g.delta - fd_delta).abs() < 1e-5, "{kind:?} delta {} vs {fd_delta}", g.delta);
+            assert!((g.gamma - fd_gamma).abs() < 1e-7, "{kind:?} gamma {} vs {fd_gamma}", g.gamma);
+
+            let eps_v = 1e-3;
+            let fd_vega = (price_b76(kind, f, k, t, vol + eps_v, df)
+                - price_b76(kind, f, k, t, vol - eps_v, df))
+                / (2.0 * eps_v);
+            assert!(
+                (g.vega - fd_vega).abs() / g.vega.abs().max(1.0) < 1e-4,
+                "{kind:?} vega {} vs {fd_vega}",
+                g.vega
+            );
+
+            // Theta = -dV/dT holding r fixed (df(T) = exp(-rT)).
+            let eps_t = 1e-5;
+            let p_tp = price_b76(kind, f, k, t + eps_t, vol, (-r * (t + eps_t)).exp());
+            let p_tm = price_b76(kind, f, k, t - eps_t, vol, (-r * (t - eps_t)).exp());
+            let fd_theta = -(p_tp - p_tm) / (2.0 * eps_t);
+            assert!(
+                (g.theta - fd_theta).abs() < 1e-1,
+                "{kind:?} theta {} vs {fd_theta}",
+                g.theta
+            );
+        }
     }
 }
