@@ -81,19 +81,40 @@ fn main() {
         z ^ (z >> 31)
     };
 
+    // Multi-regime trending + mean-reverting BTCUSDT stream (~5,000 events)
+    // with clean mid shifts so FlatBook stays uncrossed and IC/ICIR are non-flat.
+    let mut mid: i64 = base_mid;
     for step in 2..=1_651u64 {
         ts += 1_000_000; // 1 ms spacing
-        let phase = (step / 60) % 4;
-        let drift = match phase {
-            0 => 0,
-            1 => 10,
-            2 => 0,
-            _ => -10,
-        };
+        let regime = (step / 120) % 4;
         let r = next_u64();
-        let bid_top = base_mid - 10 + drift;
-        let ask_top = base_mid + 10 + drift;
-        let (bid_qty, ask_qty) = if phase < 2 {
+        let move_now = step.is_multiple_of(12);
+        let dir: i64 = match regime {
+            0 => if (r & 3) != 0 { 10 } else { -10 },  // uptrend
+            1 => if (r & 1) == 0 { 10 } else { -10 },  // choppy MR
+            2 => if (r & 3) != 0 { -10 } else { 10 },  // downtrend
+            _ => if mid > base_mid { -10 } else { 10 }, // revert toward base
+        };
+
+        let old_mid = mid;
+        if move_now {
+            let next_mid = (mid + dir).clamp(base_mid - 300, base_mid + 300);
+            if next_mid != mid {
+                mid = next_mid;
+                // Clear old inner level that would otherwise cross the shifted book.
+                let (c_side, c_px) = if mid > old_mid {
+                    (Side::Ask, old_mid + 10)
+                } else {
+                    (Side::Bid, old_mid - 10)
+                };
+                rec.push(&make(EventKind::BookDelta, ts, step, c_side, c_px, 0, 0))
+                    .unwrap();
+            }
+        }
+
+        let bid_top = mid - 10;
+        let ask_top = mid + 10;
+        let (bid_qty, ask_qty) = if dir > 0 {
             (4_200 + (r % 800) as i64, 600 + ((r >> 12) % 400) as i64)
         } else {
             (600 + (r % 400) as i64, 4_200 + ((r >> 12) % 800) as i64)
@@ -121,7 +142,13 @@ fn main() {
         .unwrap();
 
         ts += 250_000;
-        let sell_hit = step.is_multiple_of(2);
+        let sell_hit = if regime == 0 {
+            (r % 5) == 0
+        } else if regime == 2 {
+            (r % 5) != 0
+        } else {
+            step.is_multiple_of(2)
+        };
         let (t_side, t_px, t_flags) = if sell_hit {
             (Side::Ask, bid_top, FLAG_BUYER_MAKER)
         } else {
