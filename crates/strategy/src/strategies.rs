@@ -1,5 +1,5 @@
 use lob_core::{Price, Qty, Side, SymbolId};
-use lob_oms::{ClOrdId, Oms, OrderRequest};
+use lob_oms::{ClOrdId, Oms, OrderRequest, OrderState};
 use lob_replay::StrategyAction;
 use lob_vol::{OptionKind, VolSurface, greeks_b76, price_b76, sample_btc_chain};
 use std::collections::VecDeque;
@@ -137,13 +137,14 @@ fn replace_side_order(
     out: &mut Vec<StrategyAction>,
 ) {
     if let Some((id, px)) = *slot {
-        if oms.get_active(id).is_none() {
-            *slot = None;
-        } else if px.0 == price {
-            return;
-        } else {
-            out.push(StrategyAction::Cancel(id));
-            *slot = None;
+        match oms.get_active(id) {
+            None => *slot = None,
+            Some(ord) if ord.state == OrderState::PendingNew => return,
+            Some(ord) if ord.side == side && px.0 == price => return,
+            Some(_) => {
+                out.push(StrategyAction::Cancel(id));
+                *slot = None;
+            }
         }
     }
     if qty <= 0 {
@@ -202,8 +203,67 @@ fn step_target_position(
     }
 }
 
+/// Tunable parameters for [`OfiMicroStrategy`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct OfiParams {
+    pub ewma_alpha: f64,
+    pub ofi_weight: f64,
+    pub micro_weight: f64,
+    pub obi_weight: f64,
+    pub entry_threshold: f64,
+    pub size_mult: f64,
+}
+
+impl Default for OfiParams {
+    fn default() -> Self {
+        Self {
+            ewma_alpha: 0.20,
+            ofi_weight: 0.45,
+            micro_weight: 0.35,
+            obi_weight: 0.20,
+            entry_threshold: 0.08,
+            size_mult: 1.2,
+        }
+    }
+}
+
+impl OfiParams {
+    /// Deterministic 54-config grid (`3 x 3 x 3 x 2`) preserving weight sum `1.0`.
+    pub fn sweep_grid() -> Vec<Self> {
+        let mut out = Vec::with_capacity(54);
+        for &ewma_alpha in &[0.10, 0.20, 0.35] {
+            for &ofi_weight in &[0.30, 0.45, 0.65] {
+                let rem = 1.0 - ofi_weight;
+                let micro_weight = rem * (0.35 / 0.55);
+                let obi_weight = rem * (0.20 / 0.55);
+                for &entry_threshold in &[0.04, 0.08, 0.16] {
+                    for &size_mult in &[0.8, 1.4] {
+                        out.push(Self {
+                            ewma_alpha,
+                            ofi_weight,
+                            micro_weight,
+                            obi_weight,
+                            entry_threshold,
+                            size_mult,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "OFI(a={:.2},w={:.2},th={:.2},sz={:.1})",
+            self.ewma_alpha, self.ofi_weight, self.entry_threshold, self.size_mult
+        )
+    }
+}
+
 /// 1. Cont–Kukanov–Stoikov Order Flow Imbalance + Microprice + Trade Flow.
 pub struct OfiMicroStrategy {
+    params: OfiParams,
     next_id: u64,
     prev_bb: Option<(i64, i64)>,
     prev_ba: Option<(i64, i64)>,
@@ -220,7 +280,12 @@ impl Default for OfiMicroStrategy {
 
 impl OfiMicroStrategy {
     pub fn new() -> Self {
+        Self::with_params(OfiParams::default())
+    }
+
+    pub fn with_params(params: OfiParams) -> Self {
         Self {
+            params,
             next_id: 1,
             prev_bb: None,
             prev_ba: None,
@@ -274,7 +339,8 @@ impl LiveStrategy for OfiMicroStrategy {
             0.0
         };
         let norm = (snap.best_bid_qty + snap.best_ask_qty).max(1) as f64;
-        self.ofi_ewma = 0.80 * self.ofi_ewma + 0.20 * ((ofi + 0.5 * trade_push) / norm);
+        let a = self.params.ewma_alpha;
+        self.ofi_ewma = (1.0 - a) * self.ofi_ewma + a * ((ofi + 0.5 * trade_push) / norm);
 
         let spread_usd = (snap.mid_usd - (snap.best_bid as f64) / 10f64.powi(i32::from(snap.pdec)))
             .abs()
@@ -282,9 +348,12 @@ impl LiveStrategy for OfiMicroStrategy {
             * 2.0;
         let micro_sig = ((snap.micro_usd - snap.mid_usd) / spread_usd).clamp(-1.0, 1.0);
         let obi_sig = (snap.obi_ppm as f64 / 1_000_000.0).clamp(-1.0, 1.0);
-        let signal = (0.45 * self.ofi_ewma + 0.35 * micro_sig + 0.20 * obi_sig).clamp(-2.0, 2.0);
-        let target_btc = if signal.abs() > 0.08 {
-            (signal * 1.2).clamp(-1.5, 1.5)
+        let signal = (self.params.ofi_weight * self.ofi_ewma
+            + self.params.micro_weight * micro_sig
+            + self.params.obi_weight * obi_sig)
+            .clamp(-2.0, 2.0);
+        let target_btc = if signal.abs() > self.params.entry_threshold {
+            (signal * self.params.size_mult).clamp(-1.5, 1.5)
         } else {
             0.0
         };
@@ -302,17 +371,73 @@ impl LiveStrategy for OfiMicroStrategy {
     }
 
     fn reset(&mut self) {
-        *self = Self::new();
+        let params = self.params;
+        *self = Self::with_params(params);
+    }
+}
+
+/// Tunable parameters for [`AvellanedaStoikovStrategy`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AsParams {
+    pub gamma_rel: f64,
+    pub kappa_rel: f64,
+    pub tau_ticks: f64,
+    pub cooldown: u32,
+}
+
+impl Default for AsParams {
+    fn default() -> Self {
+        Self {
+            gamma_rel: 5.0,
+            kappa_rel: 150_000.0,
+            tau_ticks: 300.0,
+            cooldown: 3,
+        }
+    }
+}
+
+impl AsParams {
+    /// Deterministic 54-config grid (`3 x 3 x 3 x 2`).
+    pub fn sweep_grid() -> Vec<Self> {
+        let mut out = Vec::with_capacity(54);
+        for &gamma_rel in &[1.0, 5.0, 15.0] {
+            for &kappa_rel in &[50_000.0, 150_000.0, 400_000.0] {
+                for &tau_ticks in &[100.0, 300.0, 900.0] {
+                    for &cooldown in &[1u32, 4u32] {
+                        out.push(Self {
+                            gamma_rel,
+                            kappa_rel,
+                            tau_ticks,
+                            cooldown,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "AS(g={:.0},k={:.0}k,t={:.0},cd={})",
+            self.gamma_rel,
+            self.kappa_rel / 1_000.0,
+            self.tau_ticks,
+            self.cooldown
+        )
     }
 }
 
 /// 2. Avellaneda–Stoikov Market Maker (Itô / HJB reservation price & optimal spread).
 pub struct AvellanedaStoikovStrategy {
+    params: AsParams,
     next_id: u64,
     prev_mid: Option<f64>,
     ewma_var: f64,
-    gamma: f64,
-    kappa: f64,
+    /// Dimensionless CARA risk aversion (`gamma = gamma_rel / mid_usd`, units `1 / USD`).
+    gamma_rel: f64,
+    /// Dimensionless order-book intensity decay (`kappa = kappa_rel / mid_usd`, units `1 / USD`).
+    kappa_rel: f64,
     active_bid: Option<(ClOrdId, Price)>,
     active_ask: Option<(ClOrdId, Price)>,
     cooldown: u32,
@@ -326,12 +451,17 @@ impl Default for AvellanedaStoikovStrategy {
 
 impl AvellanedaStoikovStrategy {
     pub fn new() -> Self {
+        Self::with_params(AsParams::default())
+    }
+
+    pub fn with_params(params: AsParams) -> Self {
         Self {
+            params,
             next_id: 1,
             prev_mid: None,
             ewma_var: 1e-8,
-            gamma: 0.05,
-            kappa: 20.0,
+            gamma_rel: params.gamma_rel,
+            kappa_rel: params.kappa_rel,
             active_bid: None,
             active_ask: None,
             cooldown: 0,
@@ -361,14 +491,18 @@ impl LiveStrategy for AvellanedaStoikovStrategy {
 
         let q_btc = (oms.net_position() as f64) / 10f64.powi(i32::from(snap.qdec));
         // `ewma_var` is per-tick return variance; express horizon in matching ticks (~24s-60s).
-        let tau_ticks = 300.0;
-        let sigma_usd_sq = self.ewma_var * snap.mid_usd * snap.mid_usd;
-        let inv_skew_usd = (q_btc * self.gamma * sigma_usd_sq * tau_ticks).clamp(-10.0 / scale, 10.0 / scale);
+        let tau_ticks = self.params.tau_ticks;
+        let mid_safe = snap.mid_usd.max(1.0);
+        let gamma = self.gamma_rel / mid_safe;
+        let kappa = self.kappa_rel / mid_safe;
+        let sigma_usd_sq = self.ewma_var * mid_safe * mid_safe;
+        let inv_skew_usd =
+            (q_btc * gamma * sigma_usd_sq * tau_ticks).clamp(-10.0 / scale, 10.0 / scale);
         let reservation_usd = snap.mid_usd - inv_skew_usd;
-        let opt_spread_usd = (self.gamma * sigma_usd_sq * tau_ticks
-            + (2.0 / self.gamma) * (1.0 + self.gamma / self.kappa).ln())
+        let opt_spread_usd = (gamma * sigma_usd_sq * tau_ticks
+            + (2.0 / gamma) * (1.0 + gamma / kappa).ln())
         .max(2.0 / scale);
-        let half_ticks = (((0.5 * opt_spread_usd * scale).round() as i64) / 2).clamp(0, 1);
+        let half_ticks = (0.5 * opt_spread_usd * scale).round().clamp(1.0, 10.0) as i64;
         let res_ticks = (reservation_usd * scale).round() as i64;
 
         let bid_px = (res_ticks - half_ticks).clamp(snap.best_bid - 10, snap.best_bid);
@@ -379,7 +513,7 @@ impl LiveStrategy for AvellanedaStoikovStrategy {
         if self.cooldown > 0 {
             self.cooldown -= 1;
         } else {
-            self.cooldown = 3;
+            self.cooldown = self.params.cooldown;
             if pos < max_pos {
                 let qty = quote_qty.min(max_pos - pos);
                 replace_side_order(
@@ -415,7 +549,8 @@ impl LiveStrategy for AvellanedaStoikovStrategy {
     }
 
     fn reset(&mut self) {
-        *self = Self::new();
+        let params = self.params;
+        *self = Self::with_params(params);
     }
 }
 
@@ -437,18 +572,18 @@ impl IchimokuRegimeStrategy {
     pub fn new() -> Self {
         Self {
             next_id: 1,
-            mids: VecDeque::with_capacity(64),
+            mids: VecDeque::with_capacity(84),
             active_bid: None,
             active_ask: None,
         }
     }
 
-    fn midpoint(&self, n: usize) -> f64 {
-        let len = self.mids.len();
-        let start = len.saturating_sub(n);
+    fn midpoint_at(&self, end: usize, n: usize) -> f64 {
+        let end = end.min(self.mids.len());
+        let start = end.saturating_sub(n);
         let mut hi = f64::NEG_INFINITY;
         let mut lo = f64::INFINITY;
-        for &m in self.mids.range(start..len) {
+        for &m in self.mids.range(start..end) {
             if m > hi {
                 hi = m;
             }
@@ -472,17 +607,20 @@ impl LiveStrategy for IchimokuRegimeStrategy {
         out: &mut Vec<StrategyAction>,
     ) -> f64 {
         let mid_usd = snap.micro_usd;
-        if self.mids.len() >= 60 {
+        if self.mids.len() >= 80 {
             self.mids.pop_front();
         }
         self.mids.push_back(mid_usd);
-        if self.mids.len() < 4 {
+        let len = self.mids.len();
+        if len < 4 {
             return 0.0;
         }
-        let tenkan = self.midpoint(9);
-        let kijun = self.midpoint(26);
-        let span_a = 0.5 * (tenkan + kijun);
-        let span_b = self.midpoint(52);
+        let tenkan = self.midpoint_at(len, 9);
+        let kijun = self.midpoint_at(len, 26);
+        // Current Kumo cloud is Senkou Span A/B displaced +26 periods forward (evaluated at t - 26).
+        let kumo_end = len.saturating_sub(26).max(1);
+        let span_a = 0.5 * (self.midpoint_at(kumo_end, 9) + self.midpoint_at(kumo_end, 26));
+        let span_b = self.midpoint_at(kumo_end, 52);
         let kumo_mid = 0.5 * (span_a + span_b);
         let p_scale = 10f64.powi(i32::from(snap.pdec));
         let ba_spread_usd = (((snap.best_ask - snap.best_bid).max(1) as f64) / p_scale).max(0.10);
@@ -525,6 +663,9 @@ pub struct Black76GammaScalpStrategy {
     prev_spot: Option<f64>,
     prev_iv: Option<f64>,
     prev_opt_delta: Option<f64>,
+    prev_opt_gamma: Option<f64>,
+    prev_opt_theta: Option<f64>,
+    prev_opt_vega: Option<f64>,
     prev_ts_ns: Option<u64>,
     delta_pnl: f64,
     gamma_pnl: f64,
@@ -554,6 +695,9 @@ impl Black76GammaScalpStrategy {
             prev_spot: None,
             prev_iv: None,
             prev_opt_delta: None,
+            prev_opt_gamma: None,
+            prev_opt_theta: None,
+            prev_opt_vega: None,
             prev_ts_ns: None,
             delta_pnl: 0.0,
             gamma_pnl: 0.0,
@@ -594,7 +738,9 @@ impl LiveStrategy for Black76GammaScalpStrategy {
         } else {
             0.0
         };
+        let prev_t = self.t_years;
         self.t_years = (self.t_years - dt_years).max(0.15 / (365.0 * 24.0));
+        let effective_dt = prev_t - self.t_years;
 
         let gc = greeks_b76(OptionKind::Call, spot, k, self.t_years, iv, 1.0);
         let gp = greeks_b76(OptionKind::Put, spot, k, self.t_years, iv, 1.0);
@@ -603,19 +749,27 @@ impl LiveStrategy for Black76GammaScalpStrategy {
         let opt_vega = gc.vega + gp.vega;
         let opt_theta = gc.theta + gp.theta;
 
-        if let (Some(ps), Some(piv), Some(pd)) =
-            (self.prev_spot, self.prev_iv, self.prev_opt_delta)
-        {
+        if let (Some(ps), Some(piv), Some(pd), Some(pg), Some(pt), Some(pv)) = (
+            self.prev_spot,
+            self.prev_iv,
+            self.prev_opt_delta,
+            self.prev_opt_gamma,
+            self.prev_opt_theta,
+            self.prev_opt_vega,
+        ) {
             let ds = spot - ps;
             let div = iv - piv;
             self.delta_pnl += pd * ds;
-            self.gamma_pnl += 0.5 * opt_gamma * ds * ds;
-            self.theta_pnl += opt_theta * dt_years;
-            self.vega_pnl += opt_vega * div;
+            self.gamma_pnl += 0.5 * pg * ds * ds;
+            self.theta_pnl += pt * effective_dt;
+            self.vega_pnl += pv * div;
         }
         self.prev_spot = Some(spot);
         self.prev_iv = Some(iv);
         self.prev_opt_delta = Some(opt_delta);
+        self.prev_opt_gamma = Some(opt_gamma);
+        self.prev_opt_theta = Some(opt_theta);
+        self.prev_opt_vega = Some(opt_vega);
         self.prev_ts_ns = Some(snap.ts_ns);
 
         let cur_opt_val = price_b76(OptionKind::Call, spot, k, self.t_years, iv, 1.0)
@@ -676,8 +830,61 @@ impl LiveStrategy for Black76GammaScalpStrategy {
     }
 }
 
+/// Tunable parameters for [`KalmanOuStrategy`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct KalmanParams {
+    pub phi: f64,
+    pub q_proc: f64,
+    pub r_meas: f64,
+    pub entry_z: f64,
+    pub size_mult: f64,
+}
+
+impl Default for KalmanParams {
+    fn default() -> Self {
+        Self {
+            phi: 0.90,
+            q_proc: 0.08,
+            r_meas: 0.12,
+            entry_z: 0.10,
+            size_mult: 1.1,
+        }
+    }
+}
+
+impl KalmanParams {
+    /// Deterministic 54-config grid (`3 x 3 x 3 x 2`).
+    pub fn sweep_grid() -> Vec<Self> {
+        let mut out = Vec::with_capacity(54);
+        for &phi in &[0.80, 0.90, 0.96] {
+            for &q_proc in &[0.03, 0.08, 0.20] {
+                for &r_meas in &[0.05, 0.12, 0.30] {
+                    for &entry_z in &[0.08, 0.20] {
+                        out.push(Self {
+                            phi,
+                            q_proc,
+                            r_meas,
+                            entry_z,
+                            size_mult: 1.1,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "OU(phi={:.2},q={:.2},r={:.2},z={:.2})",
+            self.phi, self.q_proc, self.r_meas, self.entry_z
+        )
+    }
+}
+
 /// 5. 2-state Online Kalman / Ornstein–Uhlenbeck Mean-Reversion on `mid - vwap`.
 pub struct KalmanOuStrategy {
+    params: KalmanParams,
     next_id: u64,
     cum_pv: f64,
     cum_v: f64,
@@ -696,7 +903,12 @@ impl Default for KalmanOuStrategy {
 
 impl KalmanOuStrategy {
     pub fn new() -> Self {
+        Self::with_params(KalmanParams::default())
+    }
+
+    pub fn with_params(params: KalmanParams) -> Self {
         Self {
+            params,
             next_id: 1,
             cum_pv: 0.0,
             cum_v: 0.0,
@@ -729,10 +941,11 @@ impl LiveStrategy for KalmanOuStrategy {
         // Scale-invariant spread relative to top-of-book bid-ask width.
         let spread = ((snap.micro_usd - vwap) / ba_spread_usd).clamp(-10.0, 10.0);
 
-        // 1D Kalman update with OU mean-reversion damping.
-        let pred = 0.90 * self.x_mean + 0.10 * self.x_drift;
-        let p_pred = self.p_var + 0.08;
-        let r_meas = 0.12;
+        // 1D Kalman update with OU mean-reversion damping (P_{t|t-1} = phi^2 P_{t-1|t-1} + Q).
+        let phi = self.params.phi;
+        let pred = phi * self.x_mean + (1.0 - phi) * self.x_drift;
+        let p_pred = phi * phi * self.p_var + self.params.q_proc;
+        let r_meas = self.params.r_meas;
         let k_gain = p_pred / (p_pred + r_meas);
         let innov = spread - pred;
         self.x_mean = pred + k_gain * innov;
@@ -743,8 +956,8 @@ impl LiveStrategy for KalmanOuStrategy {
         let z = (innov / std_innov).clamp(-3.0, 3.0);
         // Mean-revert: negative innovation (below fair) -> buy; positive -> sell.
         let signal = (-z).clamp(-2.0, 2.0);
-        let target_btc = if signal.abs() > 0.10 {
-            (signal * 1.1).clamp(-1.5, 1.5)
+        let target_btc = if signal.abs() > self.params.entry_z {
+            (signal * self.params.size_mult).clamp(-1.5, 1.5)
         } else {
             0.0
         };
@@ -762,7 +975,8 @@ impl LiveStrategy for KalmanOuStrategy {
     }
 
     fn reset(&mut self) {
-        *self = Self::new();
+        let params = self.params;
+        *self = Self::with_params(params);
     }
 }
 

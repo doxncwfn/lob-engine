@@ -3074,6 +3074,7 @@ dependencies = [
  "lob-feed",
  "lob-oms",
  "lob-replay",
+ "lob-strategy",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3088,6 +3089,7 @@ dependencies = [
  "lob-oms",
  "lob-replay",
  "lob-vol",
+ "rayon",
 ]
 
 [[package]]

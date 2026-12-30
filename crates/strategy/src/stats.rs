@@ -112,6 +112,8 @@ pub struct StatsEngine {
     pub fees: FeeModel,
     pub horizon_bars: usize,
     pub bar_secs: f64,
+    max_bars: usize,
+    max_ic_pairs: usize,
     position_btc: f64,
     avg_entry_usd: f64,
     realized_pnl_usd: f64,
@@ -143,10 +145,26 @@ impl Default for StatsEngine {
 
 impl StatsEngine {
     pub fn new(fees: FeeModel, horizon_bars: usize, bar_secs: f64) -> Self {
+        Self::with_limits(fees, horizon_bars, bar_secs, MAX_BARS, MAX_IC_PAIRS)
+    }
+
+    pub fn new_unbounded(fees: FeeModel, horizon_bars: usize, bar_secs: f64) -> Self {
+        Self::with_limits(fees, horizon_bars, bar_secs, usize::MAX, usize::MAX)
+    }
+
+    fn with_limits(
+        fees: FeeModel,
+        horizon_bars: usize,
+        bar_secs: f64,
+        max_bars: usize,
+        max_ic_pairs: usize,
+    ) -> Self {
         Self {
             fees,
             horizon_bars: horizon_bars.max(1),
             bar_secs: bar_secs.max(0.05),
+            max_bars,
+            max_ic_pairs,
             position_btc: 0.0,
             avg_entry_usd: 0.0,
             realized_pnl_usd: 0.0,
@@ -165,9 +183,9 @@ impl StatsEngine {
             taker_fills: 0,
             equity_curve: VecDeque::with_capacity(MAX_EQUITY_POINTS),
             alpha_curve: VecDeque::with_capacity(MAX_EQUITY_POINTS),
-            bar_returns: VecDeque::with_capacity(MAX_BARS),
+            bar_returns: VecDeque::with_capacity(max_bars.min(MAX_BARS)),
             pending_ic: VecDeque::with_capacity(64),
-            resolved_ic: VecDeque::with_capacity(MAX_IC_PAIRS),
+            resolved_ic: VecDeque::with_capacity(max_ic_pairs.min(MAX_IC_PAIRS)),
         }
     }
 
@@ -175,7 +193,13 @@ impl StatsEngine {
         let fees = self.fees;
         let h = self.horizon_bars;
         let bs = self.bar_secs;
-        *self = Self::new(fees, h, bs);
+        let max_bars = self.max_bars;
+        let max_ic_pairs = self.max_ic_pairs;
+        *self = Self::with_limits(fees, h, bs, max_bars, max_ic_pairs);
+    }
+
+    pub fn bar_returns(&self) -> &VecDeque<f64> {
+        &self.bar_returns
     }
 
     pub fn on_fill(&mut self, side: Side, price_usd: f64, qty_btc: f64, is_maker: bool) {
@@ -265,7 +289,7 @@ impl StatsEngine {
             self.max_drawdown_usd = dd;
         }
 
-        if self.bar_returns.len() >= MAX_BARS {
+        if self.bar_returns.len() >= self.max_bars {
             self.bar_returns.pop_front();
         }
         self.bar_returns.push_back(bar_ret);
@@ -287,7 +311,7 @@ impl StatsEngine {
             && mid0 > 0.0
         {
             let fwd_ret = (mid_usd - mid0) / mid0;
-            if self.resolved_ic.len() >= MAX_IC_PAIRS {
+            if self.resolved_ic.len() >= self.max_ic_pairs {
                 self.resolved_ic.pop_front();
             }
             self.resolved_ic.push_back((sig0, fwd_ret));
@@ -295,7 +319,7 @@ impl StatsEngine {
     }
 
     pub fn push_return_for_test(&mut self, r: f64) {
-        if self.bar_returns.len() >= MAX_BARS {
+        if self.bar_returns.len() >= self.max_bars {
             self.bar_returns.pop_front();
         }
         self.bar_returns.push_back(r);
@@ -307,7 +331,7 @@ impl StatsEngine {
     }
 
     pub fn push_ic_pair_for_test(&mut self, signal: f64, fwd_ret: f64) {
-        if self.resolved_ic.len() >= MAX_IC_PAIRS {
+        if self.resolved_ic.len() >= self.max_ic_pairs {
             self.resolved_ic.pop_front();
         }
         self.resolved_ic.push_back((signal, fwd_ret));

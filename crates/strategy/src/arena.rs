@@ -342,6 +342,8 @@ impl StrategyArena {
         let mut snap_bids = Vec::with_capacity(128);
         let mut snap_asks = Vec::with_capacity(128);
         let mut step_counter = 0u64;
+        let mut first_step_ts: Option<u64> = None;
+        let mut last_step_ts: u64 = 0;
 
         for ev in events {
             match ev.kind {
@@ -363,6 +365,8 @@ impl StrategyArena {
                     let _ = book.apply_delta(ev.side, ev.price, ev.qty);
                     step_counter += 1;
                     if step_counter.is_multiple_of(4) {
+                        first_step_ts.get_or_insert(ev.ts_recv_ns);
+                        last_step_ts = ev.ts_recv_ns;
                         self.on_step(
                             &book,
                             None,
@@ -376,6 +380,8 @@ impl StrategyArena {
                     }
                 }
                 EventKind::Trade => {
+                    first_step_ts.get_or_insert(ev.ts_recv_ns);
+                    last_step_ts = ev.ts_recv_ns;
                     self.on_step(
                         &book,
                         Some((ev.side, ev.price.0, ev.qty.0)),
@@ -388,6 +394,14 @@ impl StrategyArena {
                     );
                 }
                 EventKind::Heartbeat => {}
+            }
+        }
+
+        if let Some(t0) = first_step_ts {
+            let bars = self.lanes.iter().map(|l| l.stats.snapshot(0.0).bars).max().unwrap_or(0);
+            if bars >= 2 && last_step_ts > t0 {
+                let elapsed_secs = (last_step_ts - t0) as f64 / 1e9;
+                self.set_bar_secs(elapsed_secs / (bars - 1) as f64);
             }
         }
     }
