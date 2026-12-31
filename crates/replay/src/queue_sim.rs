@@ -109,6 +109,18 @@ impl QueueFillSim {
         }
     }
 
+    /// Clamps conservative `qty_ahead` bounds against a full book snapshot replacement
+    /// (used by snapshot-only venues such as Hyperliquid `l2Book`).
+    #[inline]
+    pub fn on_book_snapshot(&mut self, book: &dyn L2Book) {
+        for order in &mut self.resting {
+            let cap = book.qty_at(order.side, order.price).0.max(0);
+            if order.qty_ahead > cap {
+                order.qty_ahead = cap;
+            }
+        }
+    }
+
     /// Advances resting queue positions and generates conservative maker fills from a trade print.
     pub fn on_trade(&mut self, trade_price: Price, trade_qty: Qty, ts_ns: u64, fills: &mut Vec<FillEvent>) {
         if trade_qty.0 <= 0 || self.resting.is_empty() {
@@ -217,5 +229,33 @@ mod tests {
         assert_eq!(fills[1].qty, Qty(3));
         assert_eq!(fills[1].price, Price(100));
         assert_eq!(sim.resting_len(), 0);
+    }
+
+    #[test]
+    fn on_book_snapshot_clamps_qty_ahead() {
+        let mut book = FlatBook::<5>::with_window(4096);
+        book.apply_snapshot(&[(Price(100), Qty(20))], &[(Price(102), Qty(20))], 1)
+            .unwrap();
+        let mut sim = QueueFillSim::with_capacity(4);
+        let mut fills = Vec::new();
+        let req = OrderRequest {
+            cl_ord_id: ClOrdId(7),
+            symbol_id: SymbolId(1),
+            side: Side::Bid,
+            price: Price(100),
+            qty: Qty(5),
+        };
+        sim.on_order_arrived(&req, &book, 10, &mut fills);
+        assert!(fills.is_empty());
+
+        // Snapshot shrinks displayed queue at 100 from 20 -> 4.
+        book.apply_snapshot(&[(Price(100), Qty(4))], &[(Price(102), Qty(20))], 2)
+            .unwrap();
+        sim.on_book_snapshot(&book);
+
+        // Trade of 6 now clears 4 ahead and fills 2 lots.
+        sim.on_trade(Price(100), Qty(6), 20, &mut fills);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].qty, Qty(2));
     }
 }
