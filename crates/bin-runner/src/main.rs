@@ -1,25 +1,28 @@
 use clap::{Parser, Subcommand};
 use hdrhistogram::Histogram;
 use lob_book::{FlatBook, L2Book};
-use lob_core::{Price, Qty, Side, SymbolId};
+use lob_core::{NormalizedEvent, Price, Qty, Side, SymbolId, Venue};
 use lob_feed::{
-    AlpacaAdapter, AlpacaFeed, BinanceUsdmAdapter, FeedEngineConsumer, HyperliquidAdapter,
-    InstrumentSpec, NoopRecorder, run_alpaca_feed, run_binance_feed, run_hyperliquid_feed,
+    AlpacaAdapter, AlpacaFeed, BinanceUsdmAdapter, EventRecorder, FeedEngineConsumer,
+    HyperliquidAdapter, InstrumentSpec, NoopRecorder, run_alpaca_feed, run_binance_feed,
+    run_hyperliquid_feed,
 };
 use lob_oms::{ClOrdId, KillSwitch, Oms, OrderRequest, RiskConfig};
 use lob_replay::{
     ReplayConfig, ReplayEngine, RkyvZstdReader, RkyvZstdRecorder, SimpleMakerStrategy,
 };
 use lob_strategy::{
-    DEFAULT_MARKOUT_LABELS, FeeModel, MarkoutBucketSummary, ResearchConfig, SplitConfig,
-    StrategyArena, StrategyId, SweepTarget, compare_l1_vs_l5_ofi, run_fee_sweep,
-    run_latency_decay_sweep, run_markout_analysis, run_multi_regime_sweep, run_parameter_sweep,
-    summarize_capture,
+    CrossVenueMmParams, DEFAULT_LEAD_LAG_LABELS, DEFAULT_MARKOUT_LABELS, FeeModel,
+    LeadLagDirectionReport, MarkoutBucketSummary, ResearchConfig, SplitConfig, StrategyArena,
+    StrategyId, SweepTarget, analyze_cross_venue_lead_lag, compare_l1_vs_l5_ofi,
+    run_cross_venue_fee_sweep, run_cross_venue_latency_decay, run_cross_venue_strategy,
+    run_cross_venue_sweep, run_fee_sweep, run_latency_decay_sweep, run_markout_analysis,
+    run_multi_regime_sweep, run_parameter_sweep, run_single_venue_on_laggard, summarize_capture,
 };
 use std::hint::black_box;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -195,6 +198,93 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         order_latency_us: u64,
     },
+    /// Simultaneously record Binance USD-M + Hyperliquid into one `.lobe` capture.
+    RecordDual {
+        #[arg(long, default_value = "BTCUSDT")]
+        binance_symbol: String,
+        #[arg(long, default_value = "BTC")]
+        hl_symbol: String,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 5)]
+        qty_decimals: u8,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 900)]
+        seconds: u64,
+    },
+    /// Measure empirical bidirectional cross-venue lead-lag IC/ICIR on a dual `.lobe` capture.
+    LeadLag {
+        input: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 5)]
+        qty_decimals: u8,
+    },
+    /// Compare single-venue DMM vs Cross-Venue DMM on a dual `.lobe` capture.
+    CrossVenueEval {
+        input: PathBuf,
+        #[arg(long, default_value = "hyperliquid")]
+        laggard: String,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        maker_bps: f64,
+        #[arg(long, default_value_t = 4.0, allow_hyphen_values = true)]
+        taker_bps: f64,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 5)]
+        qty_decimals: u8,
+        #[arg(long, default_value = "0,100,500,1000,5000,20000,50000")]
+        latencies_us: String,
+        #[arg(
+            long,
+            default_value = "-1.0,-0.5,-0.2,0.0,0.2,0.5,1.0",
+            allow_hyphen_values = true
+        )]
+        maker_bps_grid: String,
+        #[arg(long, default_value_t = false)]
+        sweep: bool,
+        #[arg(long, default_value_t = 8)]
+        blocks: usize,
+        #[arg(long, default_value_t = 200)]
+        embargo_events: usize,
+    },
+}
+
+struct SharedRecorder(Arc<Mutex<RkyvZstdRecorder<std::fs::File>>>);
+
+impl EventRecorder for SharedRecorder {
+    #[inline]
+    fn record(&mut self, event: &NormalizedEvent) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.record(event);
+        }
+    }
+}
+
+fn print_lead_lag_dir(label: &str, dir: &LeadLagDirectionReport) {
+    println!("\n[{label}]");
+    println!(
+        "{:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
+        "Horizon", "Samples", "Mid IC", "Mid ICIR", "OFI IC", "OFI ICIR"
+    );
+    println!("{}", "-".repeat(66));
+    let fmt = |o: Option<f64>| {
+        o.map(|v| format!("{:+.3}", clean_zero_3(v)))
+            .unwrap_or_else(|| "n/a".to_owned())
+    };
+    for (h, hl) in DEFAULT_LEAD_LAG_LABELS.iter().enumerate() {
+        let st = &dir.horizons[h];
+        println!(
+            "{:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
+            hl,
+            st.samples,
+            fmt(st.mid_ic),
+            fmt(st.mid_icir),
+            fmt(st.ofi_ic),
+            fmt(st.ofi_icir)
+        );
+    }
 }
 
 #[inline]
@@ -1193,6 +1283,354 @@ async fn main() {
                         a1s,
                         nm1s,
                         sr
+                    );
+                }
+            }
+        }
+        Command::RecordDual {
+            binance_symbol,
+            hl_symbol,
+            price_decimals,
+            qty_decimals,
+            out,
+            seconds,
+        } => {
+            let bn_spec = InstrumentSpec::new(SymbolId(1), &binance_symbol, price_decimals, qty_decimals);
+            let hl_spec = InstrumentSpec::new(SymbolId(1), &hl_symbol, price_decimals, qty_decimals);
+            let (mut bn_tx, bn_rx) = lob_book::event_channel(16_384);
+            let (mut hl_tx, hl_rx) = lob_book::event_channel(8_192);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bn_eng = Arc::clone(&stop);
+            let stop_hl_eng = Arc::clone(&stop);
+            let stop_bn_feed = Arc::clone(&stop);
+            let stop_hl_feed = Arc::clone(&stop);
+            let stop_timer = Arc::clone(&stop);
+
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                stop_timer.store(true, Ordering::Release);
+            });
+
+            let bn_engine = thread::spawn(move || {
+                let mut consumer = FeedEngineConsumer::new(FlatBook::<5>::with_window(32_768), bn_rx);
+                let mut idle_spins = 0u32;
+                while !stop_bn_eng.load(Ordering::Acquire) || !consumer.is_empty() {
+                    if consumer.poll_batch() == 0 {
+                        poll_backoff(&mut idle_spins);
+                    } else {
+                        idle_spins = 0;
+                    }
+                }
+                consumer.stats()
+            });
+            let hl_engine = thread::spawn(move || {
+                let mut consumer = FeedEngineConsumer::new(FlatBook::<5>::with_window(32_768), hl_rx);
+                let mut idle_spins = 0u32;
+                while !stop_hl_eng.load(Ordering::Acquire) || !consumer.is_empty() {
+                    if consumer.poll_batch() == 0 {
+                        poll_backoff(&mut idle_spins);
+                    } else {
+                        idle_spins = 0;
+                    }
+                }
+                consumer.stats()
+            });
+
+            let shared = Arc::new(Mutex::new(
+                RkyvZstdRecorder::create(&out).expect("failed to create dual output file"),
+            ));
+            let mut bn_rec = SharedRecorder(Arc::clone(&shared));
+            let mut hl_rec = SharedRecorder(Arc::clone(&shared));
+            let bn_ad = BinanceUsdmAdapter::new(bn_spec);
+            let hl_ad = HyperliquidAdapter::new(hl_spec);
+
+            let (bn_res, hl_res) = tokio::join!(
+                run_binance_feed(&bn_ad, &mut bn_tx, &mut bn_rec, stop_bn_feed),
+                run_hyperliquid_feed(&hl_ad, &mut hl_tx, &mut hl_rec, stop_hl_feed)
+            );
+            let bn_stats = bn_res.expect("binance feed error");
+            let hl_stats = hl_res.expect("hyperliquid feed error");
+            let bn_eng = bn_engine.join().unwrap();
+            let hl_eng = hl_engine.join().unwrap();
+            drop(bn_rec);
+            drop(hl_rec);
+            let rec = Arc::try_unwrap(shared)
+                .ok()
+                .expect("shared recorder still referenced")
+                .into_inner()
+                .expect("recorder mutex poisoned");
+            let written = rec.finish().expect("failed to flush dual replay file");
+            println!(
+                "recorded={written} bn_frames={} bn_resyncs={} bn_events={} hl_frames={} hl_resyncs={} hl_events={}",
+                bn_stats.ws_frames,
+                bn_stats.resyncs,
+                bn_eng.events_processed,
+                hl_stats.ws_frames,
+                hl_stats.resyncs,
+                hl_eng.events_processed
+            );
+        }
+        Command::LeadLag {
+            input,
+            price_decimals,
+            qty_decimals,
+        } => {
+            let reader = RkyvZstdReader::open(&input).expect("open capture");
+            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let cfg = ResearchConfig {
+                price_decimals,
+                qty_decimals,
+                ..ResearchConfig::default()
+            };
+            let rep = analyze_cross_venue_lead_lag(&events, &cfg);
+            println!(
+                "events={} bn_events={} hl_events={} duration={:.2}s basis_bps={:+.3}/{:+.3} (mean/med)",
+                rep.total_events,
+                rep.binance_events,
+                rep.hyperliquid_events,
+                rep.duration_s,
+                clean_zero_3(rep.mean_basis_bps),
+                clean_zero_3(rep.median_basis_bps)
+            );
+            print_lead_lag_dir("Binance -> Hyperliquid", &rep.bn_to_hl);
+            print_lead_lag_dir("Hyperliquid -> Binance", &rep.hl_to_bn);
+        }
+        Command::CrossVenueEval {
+            input,
+            laggard,
+            maker_bps,
+            taker_bps,
+            price_decimals,
+            qty_decimals,
+            latencies_us,
+            maker_bps_grid,
+            sweep,
+            blocks,
+            embargo_events,
+        } => {
+            let (laggard_venue, leader_venue) = match laggard.to_ascii_lowercase().as_str() {
+                "hyperliquid" | "hl" => (Venue::Hyperliquid, Venue::BinanceUsdm),
+                "binance" | "bn" => (Venue::BinanceUsdm, Venue::Hyperliquid),
+                other => {
+                    eprintln!("error: unknown --laggard '{other}' (expected hyperliquid|binance)");
+                    std::process::exit(2);
+                }
+            };
+            let reader = RkyvZstdReader::open(&input).expect("open capture");
+            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let lats = parse_latencies_us(&latencies_us);
+            let fee_grid = parse_f64_grid(&maker_bps_grid, "--maker-bps-grid");
+            let base_cfg = ResearchConfig {
+                fees: FeeModel {
+                    maker_bps,
+                    taker_bps,
+                },
+                price_decimals,
+                qty_decimals,
+                ..ResearchConfig::default()
+            };
+            let params = CrossVenueMmParams::default();
+
+            let single = run_single_venue_on_laggard(&events, laggard_venue, leader_venue, &base_cfg);
+            let cross = run_cross_venue_strategy(&events, laggard_venue, leader_venue, params, &base_cfg);
+            println!(
+                "events={} laggard={laggard_venue:?} leader={leader_venue:?} fees={:.1}/{:.1}bp",
+                events.len(),
+                maker_bps,
+                taker_bps
+            );
+            for rep in [&single, &cross] {
+                println!(
+                    "\n[{}] fills={} maker={:.1}% gross=${:+.2} fees=${:.2} net=${:+.2}",
+                    rep.label,
+                    rep.stats.fills,
+                    rep.stats.maker_pct,
+                    clean_zero(rep.stats.gross_pnl_usd),
+                    rep.stats.fees_usd,
+                    clean_zero(rep.stats.net_pnl_usd)
+                );
+                print_markout_bucket("All", &rep.markout.all);
+                print_markout_bucket("Maker", &rep.markout.maker);
+                print_markout_bucket("Taker", &rep.markout.taker);
+            }
+
+            let (ld_single, ld_cross) = run_cross_venue_latency_decay(
+                &events,
+                laggard_venue,
+                leader_venue,
+                params,
+                &lats,
+                &base_cfg,
+            );
+            for s in [&ld_single, &ld_cross] {
+                println!("\n[Latency Decay: {}]", s.label);
+                println!(
+                    "{:>12} | {:>5} | {:>6} | {:>9} | {:>9} | {:>15} | {:>15} | {:>6} | {:>6} | {:>8}",
+                    "Latency (µs)",
+                    "Fills",
+                    "Maker%",
+                    "Gross PnL",
+                    "Net PnL",
+                    "Spread Cap (bp)",
+                    "AdvSel +1s (bp)",
+                    "IC",
+                    "NW t",
+                    "SR(1D)"
+                );
+                println!("{}", "-".repeat(118));
+                for row in &s.rows {
+                    let adv = row
+                        .adv_sel_1s_bps
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let ic = row
+                        .ic
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let nw = row
+                        .nw_t
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let sr = row
+                        .sr_1d
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    println!(
+                        "{:>12} | {:>5} | {:>5.1}% | {:>+9.2} | {:>+9.2} | {:>+15.2} | {:>15} | {:>6} | {:>6} | {:>8}",
+                        row.latency_us,
+                        row.fills,
+                        row.maker_pct,
+                        clean_zero(row.gross_pnl_usd),
+                        clean_zero(row.net_pnl_usd),
+                        clean_zero(row.spread_capture_bps),
+                        adv,
+                        ic,
+                        nw,
+                        sr
+                    );
+                }
+            }
+
+            let (fs_single, fs_cross) = run_cross_venue_fee_sweep(
+                &events,
+                laggard_venue,
+                leader_venue,
+                params,
+                &fee_grid,
+                taker_bps,
+                &base_cfg,
+            );
+            for s in [&fs_single, &fs_cross] {
+                println!("\n[Fee Sweep: {}]", s.label);
+                println!(
+                    "{:>14} | {:>5} | {:>6} | {:>10} | {:>10} | {:>15} | {:>18} | {:>15} | {:>18} | {:>8}",
+                    "Maker Fee (bp)",
+                    "Fills",
+                    "Maker%",
+                    "Gross PnL",
+                    "Net PnL",
+                    "Spread Cap (bp)",
+                    "AdvSel +100ms (bp)",
+                    "AdvSel +1s (bp)",
+                    "Net Markout +1s bp",
+                    "SR(1D)"
+                );
+                println!("{}", "-".repeat(142));
+                for row in &s.rows {
+                    let a100 = row
+                        .adv_sel_100ms_bps
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let a1s = row
+                        .adv_sel_1s_bps
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let nm1s = row
+                        .net_markout_1s_bps
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let sr = row
+                        .sr_1d
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    println!(
+                        "{:>+14.2} | {:>5} | {:>5.1}% | {:>+10.2} | {:>+10.2} | {:>+15.2} | {:>18} | {:>15} | {:>18} | {:>8}",
+                        clean_zero(row.maker_bps),
+                        row.fills,
+                        row.maker_pct,
+                        clean_zero(row.gross_pnl_usd),
+                        clean_zero(row.net_pnl_usd),
+                        clean_zero(row.spread_capture_bps),
+                        a100,
+                        a1s,
+                        nm1s,
+                        sr
+                    );
+                }
+            }
+
+            if sweep {
+                if blocks < 4 || !blocks.is_multiple_of(2) {
+                    eprintln!("error: --blocks must be an even integer >= 4 (got {blocks})");
+                    std::process::exit(2);
+                }
+                let split_cfg = SplitConfig {
+                    n_blocks: blocks,
+                    purge_bars: 10,
+                    purge_ns: 0,
+                    embargo_events,
+                };
+                let rep = run_cross_venue_sweep(
+                    &events,
+                    laggard_venue,
+                    leader_venue,
+                    &base_cfg,
+                    split_cfg,
+                );
+                let c = &rep.cscv;
+                println!(
+                    "\n[Cross-Venue Sweep] K={} S={} splits={}/{} V[SR]={:.6} SR_0(K)={:+.4} PBO={:.1}% P(OOS<0)={:.1}% med_IS={:+.3} med_OOS={:+.3}",
+                    rep.k_trials,
+                    c.n_blocks,
+                    c.valid_splits,
+                    c.n_splits,
+                    rep.dsr.sr_var,
+                    clean_zero_4(rep.dsr.sr_benchmark),
+                    c.pbo * 100.0,
+                    c.prob_oos_loss * 100.0,
+                    clean_zero_3(c.median_is_sr),
+                    clean_zero_3(c.median_oos_sr)
+                );
+                println!(
+                    "{:>4} | {:<32} | {:>5} | {:>9} | {:>7} | {:>7} | {:>7} | {:>6} | {:>7}",
+                    "Rank", "Config", "Fills", "Net PnL", "IS SR", "OOS SR", "WF OOS", "NW t", "DSR(K)"
+                );
+                println!("{}", "-".repeat(114));
+                for (rank, t) in rep.ranked_trials.iter().take(5).enumerate() {
+                    let oos = if c.valid_splits == 0 {
+                        "n/a".to_owned()
+                    } else {
+                        format!("{:+.3}", clean_zero_3(t.cscv_oos_sr))
+                    };
+                    let wf = t
+                        .wf_oos_sr
+                        .map(|v| format!("{:+.3}", clean_zero_3(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let nw = t
+                        .nw_t
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    println!(
+                        "{:>4} | {:<32} | {:>5} | {:>+9.2} | {:>+7.3} | {:>7} | {:>7} | {:>6} | {:>6.1}%",
+                        rank + 1,
+                        t.label,
+                        t.fills,
+                        clean_zero(t.net_pnl_usd),
+                        clean_zero_3(t.is_sr_bar),
+                        oos,
+                        wf,
+                        nw,
+                        t.dsr_k * 100.0
                     );
                 }
             }
