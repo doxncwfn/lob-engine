@@ -181,6 +181,11 @@ cargo run --release -p lob-runner -- signal-ic capture.lobe --lambda 0.5
 cargo run --release -p lob-runner -- sweep capture.lobe --strategy all --blocks 8 --embargo-events 200
 cargo run --release -p lob-runner -- sweep --inputs reg1.lobe,reg2.lobe,reg3.lobe --strategy dmm --blocks 8 --embargo-events 200
 
+# Cross-venue lead-lag capture & evaluation (Binance USD-M + Hyperliquid)
+cargo run --release -p lob-runner -- record-dual --binance-symbol BTCUSDT --hl-symbol BTC --price-decimals 2 --qty-decimals 5 --out dual_btc_15m.lobe --seconds 900
+cargo run --release -p lob-runner -- lead-lag dual_btc_15m.lobe --price-decimals 2 --qty-decimals 5
+cargo run --release -p lob-runner -- cross-venue-eval dual_btc_15m.lobe --laggard hyperliquid --price-decimals 2 --qty-decimals 5 --sweep --blocks 8 --embargo-events 200
+
 # US Equities via Alpaca Market Data v2 WS (credentials strictly from env vars)
 export APCA_API_KEY_ID="your-key-id"
 export APCA_API_SECRET_KEY="your-secret-key"
@@ -189,7 +194,7 @@ cargo run --release -p lob-runner -- record --venue alpaca --alpaca-feed iex --s
 cargo run --release -p lob-runner -- live-paper --venue alpaca --alpaca-feed iex --symbol SPY --seconds 15
 ```
 
-See [docs/research_note.md](docs/research_note.md) for the reproducible 45-minute 3-regime (`3.50M` events) live Binance USD-M `BTCUSDT` microstructure report (markout, adverse-selection defense, fee/rebate breakeven, latency decay, `L1..L5` OFI `IC/ICIR`, CSCV `PBO`, `LORO`, and multi-trial `DSR(K)`).
+See [docs/research_note.md](docs/research_note.md) for the reproducible 3-regime `BTCUSDT` (`3.50M` ev), wider-spread `AVAXUSDT`/`DOGEUSDT`, and dual-venue Binance+Hyperliquid lead-lag microstructure reports (markout, adverse-selection defense, fee/rebate breakeven, latency decay, `L1..L5` OFI `IC/ICIR`, CSCV `PBO`, `LORO`, and multi-trial `DSR(K)`).
 
 ### Pure-WASM GPUI Web Playground (Cloudflare Pages Ready)
 

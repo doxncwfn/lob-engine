@@ -142,4 +142,90 @@ Strict zero-look-ahead event-time forward returns:
 2. **Fee / Rebate Breakeven:** At `0 µs`, `OFI Defensive MM` crosses **positive `+1s` net markout around `-0.75 bp` maker rebate** (`+0.25 bp` at `-1.0 bp` rebate), ahead of `OFI` (`+0.06 bp`) and `AS` (`-0.16 bp`). Unrebated `0.0 bp` maker fills on a `0.021 bp`-spread contract remain marginal or negative without deeper alpha.
 3. **`L1..L5` OFI Is Regime-Dependent:** Multi-level OFI (`λ = 0.5`) beats `L1` in both `IC` and `ICIR` during tighter, lower-vol regimes (`R2` & `R3`, `+1s IC = +0.233 / +0.203`), but adds variance in higher-vol `R1` (`ICIR +2.593 → +1.824`). Alpha half-life is strictly **`~5 seconds`** in every regime.
 4. **Always Pair `PBO` With `P(OOS < 0)`, `LORO`, and `DSR(K)`:** Even when top-1 `DMM` hits `+$101.75` (`PBO = 0.0%`, `OOS SR = +0.004`), **`NW t = +0.62`**, **`LORO = -0.003`**, **`P(OOS < 0) = 48.6%`**, and **`DSR(216) = 0.0%`** (`DSR(54) = 1.6%`) correctly reject it as statistically indistinguishable from noise after multiple-testing deflation.
-5. **US Equities Extension (M13c):** `lob-engine` now supports Alpaca Market Data v2 WS (`iex`/`sip`/`test`, `Venue::Alpaca = 3`, RFC-3339 ns timestamps, round-lot ×100 scaling, atomic BBO batches) feeding straight into the exact same `FlatBook<5>` / `LOBE0001` / `markout` / `latency-decay` / `sweep` pipeline. Live Alpaca smoke testing awaits `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` on the host.
+5. **US Equities Extension (M13c / M14a Live Verified):** `lob-engine` supports Alpaca Market Data v2 WS (`iex`/`sip`/`test`, `Venue::Alpaca = 3`, RFC-3339 ns timestamps, round-lot ×100 scaling, atomic BBO batches). Verified live on `FAKEPACA` (`test` feed, 15s: `recorded=11`, `ws_frames=8`, `resyncs=0`, `trades=4`, `deltas=6`, `spread_bps=142.423/142.423`, clean `markout`/`latency-decay` decode with `0` panics) and `SPY` (`iex` feed, 15s: `ws_frames=3`, `resyncs=0`, `recorded=1` — auth/subscribe verified; `0` quotes outside US regular market hours at `00:24 EST`).
+
+---
+
+## 8. M14b: Wider-Spread Asset Breakeven Study (`BTCUSDT` vs `AVAXUSDT` vs `DOGEUSDT`)
+
+Live 15-minute Binance USD-M captures recorded with **`0` resyncs** (gitignored under `captures/`):
+
+| Instrument | File | Duration | Events (`deltas / trades`) | Spread (mean / med) | RVol (ann) | Size | SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`BTCUSDT`** (R1 baseline, `pdec=2, qdec=3`) | `btcusdt_binance_15m.lobe` | `899.15 s` | `1,359,423` (`1,334,832 / 22,588`) | `0.036 / 0.021 bp` | `49.20%` | `6.7M` | `e236d8417806c1b5de035e3c4d6d7a52539ce3ca660ae6380c6567aead613559` |
+| **`AVAXUSDT`** (`pdec=3, qdec=0`) | `avaxusdt_binance_15m.lobe` | `898.89 s` | `53,115` (`50,509 / 603`) | `1.744 / 1.744 bp` | `37.82%` | `389K` | `efe0f48c40e9a55790dd0756be7a06eb65bc53ae1d6806482fa87e01ff1d4bb7` |
+| **`DOGEUSDT`** (`pdec=5, qdec=0`) | `dogeusdt_binance_15m.lobe` | `898.87 s` | `105,169` (`102,421 / 745`) | `2.081 / 2.081 bp` | `41.25%` | `738K` | `10612345b461bfe5f084594db4824932e9ac774495b18f3c7862fad1fec1d0ef` |
+
+*(Probed `Hyperliquid HYPE`: `0.143 bp` spread, `127` ev / 15s; `Hyperliquid SOL` requires `pdec=3`.)*
+
+### Markout, Fee Breakeven & Sweep Comparison (`0 / 0 µs`, `0.0 / 4.0 bp`)
+| Asset (Spread) | Strategy | Fills | Spread Cap | AdvSel `+100ms` | AdvSel `+1s` | Net Mk `+1s` (`0 bp`) | Net Mk `+1s` (`-1 bp`) | Breakeven Rebate | `L1` vs `L5` `+1s` IC (`ICIR`) | Sweep `K=216` `PBO` / `P(OOS<0)` / Top-1 `DSR(K)` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `BTCUSDT` (`0.021 bp`) | `AS` | 13,069 | `-0.06 bp` | `+0.95 bp` | `+1.10 bp` | `-1.16 bp` | `-0.16 bp` | `~ -1.16 bp` | `+0.122 (+2.593)` vs `+0.122 (+1.824)` | `0.0%` / `48.6%` / `0.0%` (3-reg `all`) |
+| `BTCUSDT` (`0.021 bp`) | `DMM` | 1,054 | `+0.14 bp` | `+0.84 bp` | `+0.87 bp` | `-0.75 bp` | **`+0.25 bp`** | `~ -0.75 bp` | — | — |
+| `AVAXUSDT` (`1.744 bp`) | `AS` | 47 | `-0.17 bp` | `+0.26 bp` | `+0.52 bp` | `-0.69 bp` | **`+0.31 bp`** | `~ -0.69 bp` | **`+0.174 (+0.816)`** vs `+0.107 (+0.323)` | `51.4%` / `41.4%` / `0.8%` (`fills=2`, `NW t=+1.34`) |
+| `AVAXUSDT` (`1.744 bp`) | `Kalman/OU` | 8 | `+0.87 bp` | `+0.22 bp` | `+0.65 bp` | **`+0.22 bp`** | `+1.22 bp` | sample `n=8` | — | — |
+| `DOGEUSDT` (`2.081 bp`) | `AS` | 50 | `-0.04 bp` | `+0.67 bp` | `+0.62 bp` | `-0.67 bp` | **`+0.33 bp`** | `~ -0.67 bp` | **`+0.115 (+0.902)`** vs `+0.009 (-0.107)` | `48.6%` / `48.6%` / `0.1%` (`fills=0` tie) |
+| `DOGEUSDT` (`2.081 bp`) | `Kalman/OU` | 12 | `+1.04 bp` | `+1.21 bp` | `+1.39 bp` | `-0.35 bp` | `+0.65 bp` | sample `n=12` | — | — |
+
+### M14b Takeaways (Honest Verdict)
+1. **FIFO Queue Priority Dominates Tick-Constrained Altcoins:** Even with **`83×–99×` wider spreads** (`1.74–2.08 bp` vs `0.021 bp`), resting 1-lot orders sit behind deep BBO queues (`AS`: 47–50 fills, `Kalman/OU`: 8–12 fills, `Ichimoku`: 4 fills, `OFI`: 0–2 fills, `DMM`: 0 fills in 15 min under conservative FIFO `QueueFillSim`).
+2. **Wider Spread Alone Does Not Turn `0.0 bp` Maker Profitable:** `AS` `+1s` net markout stays **`-0.67` to `-0.69 bp`** on `DOGEUSDT`/`AVAXUSDT` (breakeven rebate **`~ -0.68 bp`**, improved from `-1.16 bp` on `BTCUSDT` but still negative at `0.0 bp`).
+3. **`L1` Beats `L1..L5` on Tick-Constrained Altcoins:** Deep resting walls on `DOGEUSDT`/`AVAXUSDT` sharply dilute `L5` OFI (`DOGE +1s IC: +0.115 → +0.009`, `AVAX +1s IC: +0.174 → +0.107`).
+4. **No Statistically Significant Edge (`DSR(216)`):** Swept `K=216` configs fail significance (`DSR(216) <= 0.8%`, `PBO = 48.6–51.4%`).
+
+---
+
+## 9. M14c: Cross-Venue Lead-Lag (`Binance USD-M` ↔ `Hyperliquid`) & `CrossVenueDefensiveMm`
+
+Simultaneous 15-minute dual-venue capture (`captures/dual_btc_15m.lobe`, `pdec=2`, `qdec=5`, gitignored):
+- **Metadata:** `984,262` events (`bn_events=977,048`, `hl_events=7,214`), `901.54 s`, `bn_frames=25,304` (`0` resyncs), `hl_frames=1,240` (`0` resyncs, `50` `l2Book` snapshots), `5.8M`, SHA-256 `b03a7385f1b81aa6a4184160802d846fd1944889d5d1789a69183ab5723e3640`.
+- **Cross-Venue Basis (`BN - HL`, book updates only):** mean **`-0.414 bp`**, median **`-0.556 bp`**. *(Hyperliquid emits `BookReset` before every normal `l2Book` snapshot replacement; `leadlag.rs` preserves `prev_mid`/`prev_bb`/`prev_ba` and pending queues across Hyperliquid snapshots, updates `ret_bps` and resolves lead-lag horizons strictly on book updates, and uses wall-clock time-decayed basis EWMA.)*
+
+### Empirical Bidirectional Lead-Lag `IC / ICIR` (Zero Look-Ahead, `ts_recv_ns`)
+| Horizon | `BN → HL` `n` | `BN → HL` Mid IC (`ICIR`) | `BN → HL` OFI IC (`ICIR`) | `HL → BN` `n` | `HL → BN` Mid IC (`ICIR`) | `HL → BN` OFI IC (`ICIR`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `+10ms` | 25,074 | **`+0.188 (+0.916)`** | **`+0.147 (+1.055)`** | 5,131 | `-0.016 (-0.080)` | `-0.017 (-0.202)` |
+| `+50ms` | 25,072 | **`+0.187 (+0.915)`** | **`+0.147 (+1.061)`** | 5,131 | `+0.209 (+0.040)` | `+0.042 (-0.248)` |
+| `+100ms` | 25,071 | **`+0.187 (+0.910)`** | **`+0.147 (+1.079)`** | 5,131 | `+0.160 (+0.055)` | `+0.070 (-0.053)` |
+| `+500ms` | 25,048 | **`+0.188 (+0.943)`** | **`+0.150 (+1.084)`** | 5,129 | `+0.207 (-0.008)` | `+0.065 (+0.070)` |
+| `+1s` | 25,043 | **`+0.186 (+0.908)`** | **`+0.149 (+1.082)`** | 5,129 | `+0.156 (-0.140)` | `+0.063 (+0.065)` |
+
+### Single-Venue `DMM` vs `Cross-Venue DMM` (`0 / 0 µs`, `0.0 / 4.0 bp`)
+| Laggard Venue | Strategy | Fills | Maker% | Gross PnL | Fees | Net PnL | Spread Cap | AdvSel `+100ms` | AdvSel `+1s` | Net Mk `+1s` | Sweep `K=54` (`PBO` / `P(OOS<0)` / Top-1 `DSR`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `Hyperliquid` | `Single-Venue DMM` | 567 | 100.0% | `$-177.66` | `$0.00` | `$-177.66` | `+0.11 bp` | `+0.11 bp` | `+0.14 bp` | `-0.03 bp` | — |
+| `Hyperliquid` | `Cross-Venue DMM` | 148 | 100.0% | `$-102.30` | `$0.00` | `$-102.30` | `+0.11 bp` | `+0.27 bp` | `+0.27 bp` | `-0.16 bp` | `54.3%` / `70.0%` / `21.3%` (`$-17.51`, `NW t=-0.15`) |
+| `Binance` | `Single-Venue DMM` | 1,306 | 100.0% | `$-150.73` | `$0.00` | `$-150.73` | `+0.02 bp` | `+0.45 bp` | `+0.45 bp` | `-0.43 bp` | — |
+| `Binance` | `Cross-Venue DMM` | 588 | 99.7% | **`$-1.04`** | `$5.92` | **`$-6.96`** | `+0.02 bp` | **`+0.35 bp`** | **`+0.39 bp`** | `-0.45 bp` | `62.9%` / `58.6%` / `36.9%` (`$+58.82`, `NW t=+0.46`) |
+
+*(Note: `Gross PnL` is verified bit-invariant across all `maker_bps` rows. On `Binance`, `Cross-Venue DMM` slashes default loss from `$-150.73 → $-6.96` (`$-1.04` gross) and turns `+$31.04` at `-0.50 bp` rebate / `+$69.03` at `-1.00 bp` rebate, yet fails statistical significance under `K=54` sweep (`NW t=+0.46`, `PBO=62.9%`, `DSR=36.9%`).)*
+
+### Exact M14 Reproduction
+```bash
+# M14a: Live Alpaca smoke tests (.env sourced without echoing secrets)
+set -a; source .env; set +a
+./target/release/lob-runner record --venue alpaca --alpaca-feed test --symbol FAKEPACA \
+  --price-decimals 2 --qty-decimals 0 --out captures/fakepaca_test.lobe --seconds 15
+./target/release/lob-runner markout captures/fakepaca_test.lobe --price-decimals 2 --qty-decimals 0
+
+# M14b: Wider-spread Binance USD-M captures
+./target/release/lob-runner record --venue binance --symbol DOGEUSDT --price-decimals 5 --qty-decimals 0 \
+  --out captures/dogeusdt_binance_15m.lobe --seconds 900
+./target/release/lob-runner markout captures/dogeusdt_binance_15m.lobe --price-decimals 5 --qty-decimals 0
+./target/release/lob-runner fee-sweep captures/dogeusdt_binance_15m.lobe --strategy all --price-decimals 5 --qty-decimals 0
+./target/release/lob-runner signal-ic captures/dogeusdt_binance_15m.lobe --lambda 0.5 --price-decimals 5 --qty-decimals 0
+./target/release/lob-runner sweep captures/dogeusdt_binance_15m.lobe --strategy all --blocks 8 --embargo-events 200 --price-decimals 5 --qty-decimals 0
+
+# M14c: Dual-venue synchronous capture & cross-venue lead-lag evaluation
+./target/release/lob-runner record-dual --binance-symbol BTCUSDT --hl-symbol BTC \
+  --price-decimals 2 --qty-decimals 5 --out captures/dual_btc_15m.lobe --seconds 900
+./target/release/lob-runner lead-lag captures/dual_btc_15m.lobe --price-decimals 2 --qty-decimals 5
+./target/release/lob-runner cross-venue-eval captures/dual_btc_15m.lobe --laggard hyperliquid \
+  --price-decimals 2 --qty-decimals 5 --sweep --blocks 8 --embargo-events 200
+./target/release/lob-runner cross-venue-eval captures/dual_btc_15m.lobe --laggard binance \
+  --price-decimals 2 --qty-decimals 5 --sweep --blocks 8 --embargo-events 200
+```
+
+### M14c Verdict
+**Binance USD-M strongly leads Hyperliquid** across all sub-second horizons (`+10ms..+1s`: `Mid IC = +0.186..+0.188`, `Mid ICIR = +0.91..+0.94`, `OFI IC = +0.147..+0.150`, `OFI ICIR = +1.06..+1.08` across `~25,050` book updates), whereas `Hyperliquid → Binance` has `ICIR ≈ 0`. However, because Hyperliquid's WS `l2Book` only refreshes `50` times in `15 min` and non-colocated execution suffers latency/queue drag, neither direction achieves statistically significant `0.0 bp` maker alpha (`PBO = 54.3–62.9%`, `DSR(54) = 21.3–36.9%`, `NW t ≤ +0.46`).
