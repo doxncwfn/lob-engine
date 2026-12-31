@@ -89,6 +89,7 @@ impl TryFrom<ArchivedEventRecord> for NormalizedEvent {
             0 => Venue::BinanceUsdm,
             1 => Venue::Hyperliquid,
             2 => Venue::Replay,
+            3 => Venue::Alpaca,
             other => {
                 return Err(ReplayError::InvalidDiscriminant {
                     field: "venue",

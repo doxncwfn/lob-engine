@@ -3,8 +3,8 @@ use hdrhistogram::Histogram;
 use lob_book::{FlatBook, L2Book};
 use lob_core::{Price, Qty, Side, SymbolId};
 use lob_feed::{
-    BinanceUsdmAdapter, FeedEngineConsumer, HyperliquidAdapter, InstrumentSpec, NoopRecorder,
-    run_binance_feed, run_hyperliquid_feed,
+    AlpacaAdapter, AlpacaFeed, BinanceUsdmAdapter, FeedEngineConsumer, HyperliquidAdapter,
+    InstrumentSpec, NoopRecorder, run_alpaca_feed, run_binance_feed, run_hyperliquid_feed,
 };
 use lob_oms::{ClOrdId, KillSwitch, Oms, OrderRequest, RiskConfig};
 use lob_replay::{
@@ -12,8 +12,9 @@ use lob_replay::{
 };
 use lob_strategy::{
     DEFAULT_MARKOUT_LABELS, FeeModel, MarkoutBucketSummary, ResearchConfig, SplitConfig,
-    StrategyArena, StrategyId, SweepTarget, run_latency_decay_sweep, run_markout_analysis,
-    run_parameter_sweep, summarize_capture,
+    StrategyArena, StrategyId, SweepTarget, compare_l1_vs_l5_ofi, run_fee_sweep,
+    run_latency_decay_sweep, run_markout_analysis, run_multi_regime_sweep, run_parameter_sweep,
+    summarize_capture,
 };
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -39,8 +40,12 @@ enum Command {
         symbol: String,
         #[arg(long, default_value_t = 2)]
         price_decimals: u8,
-        #[arg(long, default_value_t = 3)]
-        qty_decimals: u8,
+        /// Defaults to 0 for alpaca, 5 for hyperliquid, 3 for binance.
+        #[arg(long)]
+        qty_decimals: Option<u8>,
+        /// Alpaca feed tier (`iex`, `sip`, or `test`).
+        #[arg(long, default_value = "iex")]
+        alpaca_feed: String,
         #[arg(long)]
         out: PathBuf,
         #[arg(long, default_value_t = 10)]
@@ -66,8 +71,12 @@ enum Command {
         symbol: String,
         #[arg(long, default_value_t = 2)]
         price_decimals: u8,
-        #[arg(long, default_value_t = 3)]
-        qty_decimals: u8,
+        /// Defaults to 0 for alpaca, 5 for hyperliquid, 3 for binance.
+        #[arg(long)]
+        qty_decimals: Option<u8>,
+        /// Alpaca feed tier (`iex`, `sip`, or `test`).
+        #[arg(long, default_value = "iex")]
+        alpaca_feed: String,
         #[arg(long, default_value_t = 10)]
         seconds: u64,
         /// Optional CPU core index to pin the single-writer engine thread to.
@@ -127,7 +136,10 @@ enum Command {
     },
     /// Parallel parameter sweep with purged/embargoed CSCV PBO & multi-trial DSR(K).
     Sweep {
-        input: PathBuf,
+        input: Option<PathBuf>,
+        /// Comma-separated list of `.lobe` captures for multi-regime cross-validation.
+        #[arg(long)]
+        inputs: Option<String>,
         #[arg(long, default_value = "all")]
         strategy: String,
         #[arg(long, default_value_t = 8)]
@@ -142,6 +154,38 @@ enum Command {
         maker_bps: f64,
         #[arg(long, default_value_t = 4.0, allow_hyphen_values = true)]
         taker_bps: f64,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 3)]
+        qty_decimals: u8,
+        #[arg(long, default_value_t = 0)]
+        md_latency_us: u64,
+        #[arg(long, default_value_t = 0)]
+        order_latency_us: u64,
+    },
+    /// Compare L1-only OFI vs distance-weighted L1..L5 OFI IC/ICIR across markout horizons.
+    SignalIc {
+        input: PathBuf,
+        #[arg(long, default_value_t = 0.5)]
+        lambda: f64,
+        #[arg(long, default_value_t = 2)]
+        price_decimals: u8,
+        #[arg(long, default_value_t = 3)]
+        qty_decimals: u8,
+    },
+    /// Sweep maker fee/rebate bps across a `.lobe` capture for breakeven analysis.
+    FeeSweep {
+        input: PathBuf,
+        #[arg(
+            long,
+            default_value = "-1.0,-0.5,-0.2,0.0,0.2,0.5,1.0",
+            allow_hyphen_values = true
+        )]
+        maker_bps_grid: String,
+        #[arg(long, default_value_t = 4.0, allow_hyphen_values = true)]
+        taker_bps: f64,
+        #[arg(long, default_value = "all")]
+        strategy: String,
         #[arg(long, default_value_t = 2)]
         price_decimals: u8,
         #[arg(long, default_value_t = 3)]
@@ -201,14 +245,15 @@ fn print_markout_bucket(bucket_name: &str, bucket: &MarkoutBucketSummary) {
 
 fn parse_strategy_filter(spec: &str) -> Vec<StrategyId> {
     match spec.to_ascii_lowercase().as_str() {
-        "all" => StrategyId::ALL.to_vec(),
+        "all" => StrategyId::RESEARCH_ALL.to_vec(),
         "ofi" => vec![StrategyId::OfiMicro],
         "as" | "avellaneda" => vec![StrategyId::AvellanedaStoikov],
         "ichi" | "ichimoku" => vec![StrategyId::IchimokuGex],
         "b76" | "gamma" => vec![StrategyId::Black76GammaScalp],
         "kalman" | "ou" => vec![StrategyId::KalmanOu],
+        "dmm" | "defensive" => vec![StrategyId::OfiDefensiveMm],
         other => {
-            eprintln!("error: unknown --strategy '{other}' (expected ofi|as|ichi|b76|kalman|all)");
+            eprintln!("error: unknown --strategy '{other}' (expected ofi|as|ichi|b76|kalman|dmm|all)");
             std::process::exit(2);
         }
     }
@@ -219,12 +264,33 @@ fn parse_sweep_target(spec: &str) -> SweepTarget {
         "ofi" => SweepTarget::Ofi,
         "as" | "avellaneda" => SweepTarget::AvellanedaStoikov,
         "kalman" | "ou" => SweepTarget::Kalman,
+        "dmm" | "defensive" => SweepTarget::DefensiveMm,
         "all" => SweepTarget::All,
         other => {
-            eprintln!("error: unknown --strategy value '{other}' (expected ofi|as|kalman|all)");
+            eprintln!("error: unknown --strategy value '{other}' (expected ofi|as|kalman|dmm|all)");
             std::process::exit(2);
         }
     }
+}
+
+fn parse_f64_grid(spec: &str, flag: &str) -> Vec<f64> {
+    let vals: Vec<f64> = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                eprintln!("error: invalid float '{s}' in {flag}");
+                std::process::exit(2);
+            }
+        })
+        .collect();
+    if vals.is_empty() {
+        eprintln!("error: {flag} must contain at least one value");
+        std::process::exit(2);
+    }
+    vals
 }
 
 fn parse_latencies_us(spec: &str) -> Vec<u64> {
@@ -243,6 +309,26 @@ fn parse_latencies_us(spec: &str) -> Vec<u64> {
         std::process::exit(2);
     }
     vals
+}
+
+fn resolve_qty_decimals(venue: &str, opt: Option<u8>) -> u8 {
+    opt.unwrap_or(match venue {
+        "alpaca" => 0,
+        "hyperliquid" => 5,
+        _ => 3,
+    })
+}
+
+fn read_alpaca_credentials() -> (String, String) {
+    let key = std::env::var("APCA_API_KEY_ID").unwrap_or_default();
+    let secret = std::env::var("APCA_API_SECRET_KEY").unwrap_or_default();
+    if key.is_empty() || secret.is_empty() {
+        eprintln!(
+            "error: Alpaca venue requires non-empty APCA_API_KEY_ID and APCA_API_SECRET_KEY env vars"
+        );
+        std::process::exit(2);
+    }
+    (key, secret)
 }
 
 fn hex(bytes: &[u8; 32]) -> String {
@@ -408,11 +494,24 @@ async fn main() {
             symbol,
             price_decimals,
             qty_decimals,
+            alpaca_feed,
             out,
             seconds,
             pin_core,
         } => {
-            let spec = InstrumentSpec::new(SymbolId(1), &symbol, price_decimals, qty_decimals);
+            let venue_lc = venue.to_ascii_lowercase();
+            let qdec = resolve_qty_decimals(&venue_lc, qty_decimals);
+            let alpaca_ctx = if venue_lc == "alpaca" {
+                let (key, secret) = read_alpaca_credentials();
+                let feed = AlpacaFeed::parse(&alpaca_feed).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                });
+                Some((key, secret, feed))
+            } else {
+                None
+            };
+            let spec = InstrumentSpec::new(SymbolId(1), &symbol, price_decimals, qdec);
             let (mut tx, rx) = lob_book::event_channel(8_192);
             let stop = Arc::new(AtomicBool::new(false));
             let stop_eng = Arc::clone(&stop);
@@ -435,7 +534,14 @@ async fn main() {
                 consumer.stats()
             });
             let mut recorder = RkyvZstdRecorder::create(&out).expect("failed to create output file");
-            let io_stats = match venue.as_str() {
+            let io_stats = match venue_lc.as_str() {
+                "alpaca" => {
+                    let (key, secret, feed) = alpaca_ctx.expect("alpaca ctx");
+                    let ad = AlpacaAdapter::new(spec, feed).expect("invalid alpaca spec");
+                    run_alpaca_feed(&ad, &key, &secret, &mut tx, &mut recorder, stop)
+                        .await
+                        .expect("feed error")
+                }
                 "hyperliquid" => {
                     let ad = HyperliquidAdapter::new(spec);
                     run_hyperliquid_feed(&ad, &mut tx, &mut recorder, stop)
@@ -461,10 +567,23 @@ async fn main() {
             symbol,
             price_decimals,
             qty_decimals,
+            alpaca_feed,
             seconds,
             pin_core,
         } => {
-            let spec = InstrumentSpec::new(SymbolId(1), &symbol, price_decimals, qty_decimals);
+            let venue_lc = venue.to_ascii_lowercase();
+            let qdec = resolve_qty_decimals(&venue_lc, qty_decimals);
+            let alpaca_ctx = if venue_lc == "alpaca" {
+                let (key, secret) = read_alpaca_credentials();
+                let feed = AlpacaFeed::parse(&alpaca_feed).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                });
+                Some((key, secret, feed))
+            } else {
+                None
+            };
+            let spec = InstrumentSpec::new(SymbolId(1), &symbol, price_decimals, qdec);
             let (mut tx, rx) = lob_book::event_channel(8_192);
             let stop = Arc::new(AtomicBool::new(false));
             let stop_eng = Arc::clone(&stop);
@@ -492,7 +611,14 @@ async fn main() {
                 )
             });
             let mut recorder = NoopRecorder;
-            let io_stats = match venue.as_str() {
+            let io_stats = match venue_lc.as_str() {
+                "alpaca" => {
+                    let (key, secret, feed) = alpaca_ctx.expect("alpaca ctx");
+                    let ad = AlpacaAdapter::new(spec, feed).expect("invalid alpaca spec");
+                    run_alpaca_feed(&ad, &key, &secret, &mut tx, &mut recorder, stop)
+                        .await
+                        .expect("feed error")
+                }
                 "hyperliquid" => {
                     let ad = HyperliquidAdapter::new(spec);
                     run_hyperliquid_feed(&ad, &mut tx, &mut recorder, stop)
@@ -786,6 +912,7 @@ async fn main() {
         }
         Command::Sweep {
             input,
+            inputs,
             strategy,
             blocks,
             embargo_events,
@@ -802,8 +929,30 @@ async fn main() {
                 eprintln!("error: --blocks must be an even integer >= 4 (got {blocks})");
                 std::process::exit(2);
             }
-            let reader = RkyvZstdReader::open(&input).expect("open capture");
-            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let paths: Vec<PathBuf> = if let Some(spec) = inputs {
+                spec.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            } else if let Some(p) = input {
+                vec![p]
+            } else {
+                eprintln!("error: provide either <input.lobe> or --inputs cap1.lobe,cap2.lobe");
+                std::process::exit(2);
+            };
+            if paths.is_empty() {
+                eprintln!("error: no input captures specified");
+                std::process::exit(2);
+            }
+            let streams: Vec<Vec<_>> = paths
+                .iter()
+                .map(|p| {
+                    let reader = RkyvZstdReader::open(p).expect("open capture");
+                    reader.collect::<Result<Vec<_>, _>>().expect("decode capture")
+                })
+                .collect();
+            let total_events: usize = streams.iter().map(Vec::len).sum();
             let target = parse_sweep_target(&strategy);
             let research_cfg = ResearchConfig {
                 fees: FeeModel {
@@ -822,11 +971,28 @@ async fn main() {
                 purge_ns: purge_ms.saturating_mul(1_000_000),
                 embargo_events,
             };
-            let rep = run_parameter_sweep(&events, target, &research_cfg, split_cfg);
+            let (rep, loro_opt, per_trial_loro) = if streams.len() == 1 {
+                let r = run_parameter_sweep(&streams[0], target, &research_cfg, split_cfg);
+                let n = r.k_trials;
+                (r, None, vec![None; n])
+            } else {
+                let refs: Vec<&[_]> = streams.iter().map(Vec::as_slice).collect();
+                let mr = run_multi_regime_sweep(&refs, target, &research_cfg, split_cfg);
+                println!(
+                    "regimes={} bars_per_regime={:?} loro_sel_OOS_SR={}",
+                    mr.n_regimes,
+                    mr.regime_bar_counts,
+                    mr.loro_selected_oos_sr
+                        .map(|v| format!("{:+.3}", clean_zero_3(v)))
+                        .unwrap_or_else(|| "n/a".to_owned())
+                );
+                (mr.sweep, mr.loro_selected_oos_sr, mr.per_trial_loro_oos_sr)
+            };
+            let _ = loro_opt;
             let c = &rep.cscv;
             println!(
                 "events={} strategy={} K={} S={} splits={}/{} purge_bars={} purge_ms={} embargo_events={} fees={:.1}/{:.1}bp lat={}/{}us",
-                events.len(),
+                total_events,
                 strategy,
                 rep.k_trials,
                 c.n_blocks,
@@ -864,7 +1030,7 @@ async fn main() {
                 );
             }
             println!(
-                "\n{:>4} | {:<32} | {:>5} | {:>9} | {:>7} | {:>7} | {:>7} | {:>6} | {:>7}",
+                "\n{:>4} | {:<32} | {:>5} | {:>9} | {:>7} | {:>7} | {:>7} | {:>7} | {:>6} | {:>7}",
                 "Rank",
                 "Config",
                 "Fills",
@@ -872,10 +1038,11 @@ async fn main() {
                 "IS SR",
                 "OOS SR",
                 "WF OOS",
+                "LORO",
                 "NW t",
                 "DSR(K)"
             );
-            println!("{}", "-".repeat(114));
+            println!("{}", "-".repeat(124));
             for (rank, t) in rep.ranked_trials.iter().take(5).enumerate() {
                 let oos = if c.valid_splits == 0 {
                     "n/a".to_owned()
@@ -886,12 +1053,15 @@ async fn main() {
                     .wf_oos_sr
                     .map(|v| format!("{:+.3}", clean_zero_3(v)))
                     .unwrap_or_else(|| "n/a".to_owned());
+                let loro = per_trial_loro[t.grid_idx]
+                    .map(|v| format!("{:+.3}", clean_zero_3(v)))
+                    .unwrap_or_else(|| "n/a".to_owned());
                 let nw = t
                     .nw_t
                     .map(|v| format!("{:+.2}", clean_zero(v)))
                     .unwrap_or_else(|| "n/a".to_owned());
                 println!(
-                    "{:>4} | {:<32} | {:>5} | {:>+9.2} | {:>+7.3} | {:>7} | {:>7} | {:>6} | {:>6.1}%",
+                    "{:>4} | {:<32} | {:>5} | {:>+9.2} | {:>+7.3} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6.1}%",
                     rank + 1,
                     t.label,
                     t.fills,
@@ -899,9 +1069,132 @@ async fn main() {
                     clean_zero_3(t.is_sr_bar),
                     oos,
                     wf,
+                    loro,
                     nw,
                     t.dsr_k * 100.0
                 );
+            }
+        }
+        Command::SignalIc {
+            input,
+            lambda,
+            price_decimals,
+            qty_decimals,
+        } => {
+            let reader = RkyvZstdReader::open(&input).expect("open capture");
+            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let cfg = ResearchConfig {
+                price_decimals,
+                qty_decimals,
+                ..ResearchConfig::default()
+            };
+            let rep = compare_l1_vs_l5_ofi(&events, &cfg, lambda);
+            println!("events={} lambda={:.3}", events.len(), rep.lambda);
+            println!(
+                "{:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
+                "Horizon", "L1 n", "L1 IC", "L1 ICIR", "L5 n", "L5 IC", "L5 ICIR"
+            );
+            println!("{}", "-".repeat(78));
+            for (h, label) in DEFAULT_MARKOUT_LABELS.iter().enumerate() {
+                let s1 = &rep.l1_horizons[h];
+                let s5 = &rep.l5_horizons[h];
+                let f = |o: Option<f64>| {
+                    o.map(|v| format!("{:+.3}", clean_zero_3(v)))
+                        .unwrap_or_else(|| "n/a".to_owned())
+                };
+                println!(
+                    "{:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
+                    label,
+                    s1.samples,
+                    f(s1.ic),
+                    f(s1.icir),
+                    s5.samples,
+                    f(s5.ic),
+                    f(s5.icir)
+                );
+            }
+        }
+        Command::FeeSweep {
+            input,
+            maker_bps_grid,
+            taker_bps,
+            strategy,
+            price_decimals,
+            qty_decimals,
+            md_latency_us,
+            order_latency_us,
+        } => {
+            let reader = RkyvZstdReader::open(&input).expect("open capture");
+            let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().expect("decode capture");
+            let strategies = parse_strategy_filter(&strategy);
+            let grid = parse_f64_grid(&maker_bps_grid, "--maker-bps-grid");
+            let base_cfg = ResearchConfig {
+                fees: FeeModel {
+                    maker_bps: 0.0,
+                    taker_bps,
+                },
+                price_decimals,
+                qty_decimals,
+                md_latency_ns: md_latency_us.saturating_mul(1_000),
+                order_latency_ns: order_latency_us.saturating_mul(1_000),
+                ..ResearchConfig::default()
+            };
+            let series = run_fee_sweep(&events, &strategies, &grid, taker_bps, &base_cfg);
+            println!(
+                "events={} taker_bps={:.2}bp md_lat={}us ord_lat={}us maker_bps_grid={:?}",
+                events.len(),
+                taker_bps,
+                md_latency_us,
+                order_latency_us,
+                grid
+            );
+            for s in &series {
+                println!("\n[{}]", s.label);
+                println!(
+                    "{:>14} | {:>5} | {:>6} | {:>10} | {:>10} | {:>15} | {:>18} | {:>15} | {:>18} | {:>8}",
+                    "Maker Fee (bp)",
+                    "Fills",
+                    "Maker%",
+                    "Gross PnL",
+                    "Net PnL",
+                    "Spread Cap (bp)",
+                    "AdvSel +100ms (bp)",
+                    "AdvSel +1s (bp)",
+                    "Net Markout +1s bp",
+                    "SR(1D)"
+                );
+                println!("{}", "-".repeat(142));
+                for row in &s.rows {
+                    let a100 = row
+                        .adv_sel_100ms_bps
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let a1s = row
+                        .adv_sel_1s_bps
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let nm1s = row
+                        .net_markout_1s_bps
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    let sr = row
+                        .sr_1d
+                        .map(|v| format!("{:+.2}", clean_zero(v)))
+                        .unwrap_or_else(|| "n/a".to_owned());
+                    println!(
+                        "{:>+14.2} | {:>5} | {:>5.1}% | {:>+10.2} | {:>+10.2} | {:>+15.2} | {:>18} | {:>15} | {:>18} | {:>8}",
+                        clean_zero(row.maker_bps),
+                        row.fills,
+                        row.maker_pct,
+                        clean_zero(row.gross_pnl_usd),
+                        clean_zero(row.net_pnl_usd),
+                        clean_zero(row.spread_capture_bps),
+                        a100,
+                        a1s,
+                        nm1s,
+                        sr
+                    );
+                }
             }
         }
     }

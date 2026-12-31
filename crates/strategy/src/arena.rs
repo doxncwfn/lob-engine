@@ -4,7 +4,7 @@ use crate::strategies::{
     ItoAttribution, KalmanOuStrategy, LiveStrategy, MarketSnapshot, OfiMicroStrategy, StrategyId,
     run_bottleneck_probe,
 };
-use lob_book::{FlatBook, L2Book};
+use lob_book::{BookLevel, FlatBook, L2Book};
 use lob_core::{EventKind, NormalizedEvent, Price, Qty, Side};
 use lob_oms::{FillEvent, KillSwitch, Oms, RiskConfig};
 use lob_replay::{QueueFillSim, StrategyAction};
@@ -204,12 +204,27 @@ impl StrategyArena {
             .map(|m| (m as f64) / (1_000_000.0 * p_scale))
             .unwrap_or(mid_usd);
 
+        let mut bid_buf = [BookLevel::default(); 5];
+        let mut ask_buf = [BookLevel::default(); 5];
+        let nb = book.top_k_levels(Side::Bid, &mut bid_buf);
+        let na = book.top_k_levels(Side::Ask, &mut ask_buf);
+        let mut top_bids = [(0i64, 0i64); 5];
+        let mut top_asks = [(0i64, 0i64); 5];
+        for (i, lvl) in bid_buf.iter().take(nb).enumerate() {
+            top_bids[i] = (lvl.price.0, lvl.qty.0);
+        }
+        for (i, lvl) in ask_buf.iter().take(na).enumerate() {
+            top_asks[i] = (lvl.price.0, lvl.qty.0);
+        }
+
         let snap = MarketSnapshot {
             ts_ns: now_ns,
             best_bid: bb.price.0,
             best_ask: ba.price.0,
             best_bid_qty: bb.qty.0,
             best_ask_qty: ba.qty.0,
+            top_bids,
+            top_asks,
             mid_usd,
             micro_usd,
             obi_ppm: book.top_k_obi_ppm(),
@@ -735,6 +750,8 @@ mod tests {
             best_ask: 483_020,
             best_bid_qty: 1_000,
             best_ask_qty: 1_000,
+            top_bids: [(483_000, 1_000), (0, 0), (0, 0), (0, 0), (0, 0)],
+            top_asks: [(483_020, 1_000), (0, 0), (0, 0), (0, 0), (0, 0)],
             mid_usd: 48_301.0,
             micro_usd: 48_301.0,
             obi_ppm: 0,

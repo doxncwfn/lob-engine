@@ -41,14 +41,14 @@ Browser WASM Playground (crates/ui-gpui, GPUI 0.3.0 WebGPU/WebGL2)
 
 | Crate / Path | Role |
 | --- | --- |
-| `crates/core` | Fixed-point `Price(i64)`, `Qty(i64)`, `SymbolId`, `Side`, `Venue`, 64B `NormalizedEvent`, `BookError` (zero `f64`) |
+| `crates/core` | Fixed-point `Price(i64)`, `Qty(i64)`, `SymbolId`, `Side`, `Venue` (`BinanceUsdm`, `Hyperliquid`, `Replay`, `Alpaca`), 64B `NormalizedEvent`, `BookError` (zero `f64`) |
 | `crates/book` | `L2Book` trait, `BTreeBook<K>`, `FlatBook<K>`, **`L3Book`** (intrusive FIFO slab + tombstone-free `OrderIdMap`), shared `TwoLevelBitset`, `TopKTracker<K>`, `rtrb` SPSC |
-| `crates/feed` | `BinanceUsdmAdapter`, `BinanceSyncFsm` (`U/u/pu`), `HyperliquidAdapter`, **`coinbase`** (`full` L3 WS), **`itch`** (zero-copy ITCH 5.0 subset), **`fast_scan`** (zero-alloc Binance byte-slice scanner) |
+| `crates/feed` | `BinanceUsdmAdapter`, `BinanceSyncFsm` (`U/u/pu`), `HyperliquidAdapter`, **`AlpacaAdapter`** (v2 US equities `iex`/`sip`/`test`, RFC-3339 ns, round-lot ×100, atomic BBO emitter), **`coinbase`** (`full` L3 WS), **`itch`** (zero-copy ITCH 5.0 subset), **`fast_scan`** (zero-alloc Binance byte-slice scanner) |
 | `crates/oms` | `OrderState` FSM, fixed-capacity `Oms` (cached `O(1)` own BBO), inline `RiskGate`, **`ExecutionReconciler`** (reconnect FSM), atomic `KillSwitch` |
 | `crates/replay` | `LOBE0001` chunked `rkyv 0.8 + zstd` (`ruzstd` in WASM), conservative FIFO `QueueFillSim`, `ReplayEngine`, SHA-256 hashes |
-| `crates/bin-runner` | `lob-runner` CLI: `record \| replay \| live-paper \| eval-strat \| markout \| latency-decay \| sweep \| bench` (with optional `--pin-core`) |
+| `crates/bin-runner` | `lob-runner` CLI: `record \| replay \| live-paper \| eval-strat \| markout \| latency-decay \| fee-sweep \| signal-ic \| sweep \| bench` (with optional `--pin-core`) |
 | `crates/vol` | `lob-vol`: Black-76 pricing/Greeks/IV solver, Deribit options chain parser, GEX Flip/Wall aggregator, SVI smile fit + butterfly/calendar no-arb checks |
-| `crates/strategy` | `lob-strategy`: 5 deterministic strategies (`OFI / Microprice`, `Avellaneda-Stoikov`, `Ichimoku + GEX`, `Black-76 Gamma`, `Kalman / OU MR`), `StatsEngine` (`Net PnL`, `IC/ICIR`, `NW t`, `SR 1D`, `DSR`), `markout` decomposition, dual-book `latency-decay`, purged/embargoed `CSCV PBO` & multi-trial `DSR(K)` (`rayon` behind optional `parallel` feature) |
+| `crates/strategy` | `lob-strategy`: 6 research strategies (5 live UI lanes + `OFI Defensive MM`), `MultiLevelOfi` (`L1..L5`), `StatsEngine`, `markout`, dual-book `latency-decay`, `fee-sweep`, purged/embargoed `CSCV PBO`, multi-regime `LORO`, & multi-trial `DSR(K)` (`rayon` behind optional `parallel` feature) |
 | `crates/ui-gpui` | Pure-WASM GPUI Web 6-tab playground (`Live L2 & Paper OMS`, `Deterministic Replay`, `L3 & Reconcile`, `Benchmarks & Arch`, `Vol & GEX`, `Strategy Lab`) + Cloudflare Pages `_headers` |
 | `benches/` | `book_bench`, `l3_bench`, `parser_bench`, `strategy_bench` (Criterion); `latency_hist`, `tick_to_trade`, `rdtsc_bench` (HdrHistogram / `x86_64` `lfence+rdtsc`) |
 | `tests/` | `proptest` invariants (`book`, `l3`, `oms`, `reconcile`), `feed_sync_e2e`, `replay_determinism`, 3× `dhat` `zero_alloc*` gates |
@@ -176,10 +176,20 @@ cargo run --release -p lob-runner -- replay --input capture.lobe --md-latency-ns
 cargo run --release -p lob-runner -- eval-strat capture.lobe --maker-bps 0.0 --taker-bps 4.0
 cargo run --release -p lob-runner -- markout capture.lobe --maker-bps 0.0 --taker-bps 4.0
 cargo run --release -p lob-runner -- latency-decay capture.lobe --latencies-us 0,100,500,1000,5000,20000,50000
+cargo run --release -p lob-runner -- fee-sweep capture.lobe --maker-bps-grid -1.0,-0.5,-0.2,0.0,0.2,0.5,1.0 --strategy all
+cargo run --release -p lob-runner -- signal-ic capture.lobe --lambda 0.5
 cargo run --release -p lob-runner -- sweep capture.lobe --strategy all --blocks 8 --embargo-events 200
+cargo run --release -p lob-runner -- sweep --inputs reg1.lobe,reg2.lobe,reg3.lobe --strategy dmm --blocks 8 --embargo-events 200
+
+# US Equities via Alpaca Market Data v2 WS (credentials strictly from env vars)
+export APCA_API_KEY_ID="your-key-id"
+export APCA_API_SECRET_KEY="your-secret-key"
+cargo run --release -p lob-runner -- record --venue alpaca --alpaca-feed test --symbol FAKEPACA --out fakepaca.lobe --seconds 10
+cargo run --release -p lob-runner -- record --venue alpaca --alpaca-feed iex --symbol SPY --price-decimals 2 --qty-decimals 0 --out spy_iex.lobe --seconds 900
+cargo run --release -p lob-runner -- live-paper --venue alpaca --alpaca-feed iex --symbol SPY --seconds 15
 ```
 
-See [docs/research_note.md](docs/research_note.md) for the reproducible 15-minute live Binance USD-M `BTCUSDT` microstructure report (markout, adverse selection, latency decay, CSCV `PBO`, and multi-trial `DSR(K)`).
+See [docs/research_note.md](docs/research_note.md) for the reproducible 45-minute 3-regime (`3.50M` events) live Binance USD-M `BTCUSDT` microstructure report (markout, adverse-selection defense, fee/rebate breakeven, latency decay, `L1..L5` OFI `IC/ICIR`, CSCV `PBO`, `LORO`, and multi-trial `DSR(K)`).
 
 ### Pure-WASM GPUI Web Playground (Cloudflare Pages Ready)
 

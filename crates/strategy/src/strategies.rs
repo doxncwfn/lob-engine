@@ -11,15 +11,27 @@ pub enum StrategyId {
     IchimokuGex,
     Black76GammaScalp,
     KalmanOu,
+    OfiDefensiveMm,
 }
 
 impl StrategyId {
+    /// Original 5 live lanes preserved for `StrategyArena` and GPUI `Strategy Lab`.
     pub const ALL: [Self; 5] = [
         Self::OfiMicro,
         Self::AvellanedaStoikov,
         Self::IchimokuGex,
         Self::Black76GammaScalp,
         Self::KalmanOu,
+    ];
+
+    /// Extended 6 research strategies including [`Self::OfiDefensiveMm`].
+    pub const RESEARCH_ALL: [Self; 6] = [
+        Self::OfiMicro,
+        Self::AvellanedaStoikov,
+        Self::IchimokuGex,
+        Self::Black76GammaScalp,
+        Self::KalmanOu,
+        Self::OfiDefensiveMm,
     ];
 
     pub const fn idx(self) -> usize {
@@ -29,6 +41,7 @@ impl StrategyId {
             Self::IchimokuGex => 2,
             Self::Black76GammaScalp => 3,
             Self::KalmanOu => 4,
+            Self::OfiDefensiveMm => 5,
         }
     }
 
@@ -39,6 +52,7 @@ impl StrategyId {
             Self::IchimokuGex => "Ichimoku + GEX",
             Self::Black76GammaScalp => "Black-76 Gamma",
             Self::KalmanOu => "Kalman / OU MR",
+            Self::OfiDefensiveMm => "OFI Defensive MM",
         }
     }
 
@@ -49,6 +63,7 @@ impl StrategyId {
             Self::IchimokuGex => "ICHI",
             Self::Black76GammaScalp => "B76G",
             Self::KalmanOu => "OU",
+            Self::OfiDefensiveMm => "DMM",
         }
     }
 }
@@ -91,6 +106,10 @@ pub struct MarketSnapshot {
     pub best_ask: i64,
     pub best_bid_qty: i64,
     pub best_ask_qty: i64,
+    /// Top-5 bid `(price_ticks, qty_lots)` levels ordered best-to-worst (`(0, 0)` if absent).
+    pub top_bids: [(i64, i64); 5],
+    /// Top-5 ask `(price_ticks, qty_lots)` levels ordered best-to-worst (`(0, 0)` if absent).
+    pub top_asks: [(i64, i64); 5],
     pub mid_usd: f64,
     pub micro_usd: f64,
     pub obi_ppm: i32,
@@ -203,6 +222,97 @@ fn step_target_position(
     }
 }
 
+/// Distance-weighted multi-level (`L1..L5`) Cont–Kukanov–Stoikov OFI tracker.
+/// Level weights decay exponentially: `w_l = exp(-lambda * l)` for `l = 0..5`.
+#[derive(Copy, Clone, Debug)]
+pub struct MultiLevelOfi {
+    weights: [f64; 5],
+    alpha: f64,
+    prev_bids: [(i64, i64); 5],
+    prev_asks: [(i64, i64); 5],
+    initialized: bool,
+    ewma: f64,
+}
+
+impl MultiLevelOfi {
+    pub fn new(lambda: f64, alpha: f64) -> Self {
+        let lam = lambda.max(0.0);
+        let weights = [
+            1.0,
+            (-lam).exp(),
+            (-2.0 * lam).exp(),
+            (-3.0 * lam).exp(),
+            (-4.0 * lam).exp(),
+        ];
+        Self {
+            weights,
+            alpha: alpha.clamp(1e-4, 1.0),
+            prev_bids: [(0, 0); 5],
+            prev_asks: [(0, 0); 5],
+            initialized: false,
+            ewma: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_bids = [(0, 0); 5];
+        self.prev_asks = [(0, 0); 5];
+        self.initialized = false;
+        self.ewma = 0.0;
+    }
+
+    #[inline]
+    pub fn update(&mut self, bids: &[(i64, i64); 5], asks: &[(i64, i64); 5], trade_push: f64) -> f64 {
+        let mut ofi_num = 0.0;
+        let mut depth_den = 0.0;
+        if self.initialized {
+            for l in 0..5 {
+                let w = self.weights[l];
+                let (p_bb, q_bb) = self.prev_bids[l];
+                let (c_bb, cq_bb) = bids[l];
+                if !(p_bb == 0 && q_bb == 0 && c_bb == 0 && cq_bb == 0) {
+                    if c_bb > p_bb {
+                        ofi_num += w * cq_bb as f64;
+                    } else if c_bb == p_bb {
+                        ofi_num += w * (cq_bb - q_bb) as f64;
+                    } else {
+                        ofi_num -= w * q_bb as f64;
+                    }
+                    depth_den += w * cq_bb.max(0) as f64;
+                }
+
+                let (p_ba, q_ba) = self.prev_asks[l];
+                let (c_ba, cq_ba) = asks[l];
+                if !(p_ba == 0 && q_ba == 0 && c_ba == 0 && cq_ba == 0) {
+                    if p_ba == 0 {
+                        ofi_num -= w * cq_ba as f64;
+                    } else if c_ba == 0 {
+                        ofi_num += w * q_ba as f64;
+                    } else if c_ba < p_ba {
+                        ofi_num -= w * cq_ba as f64;
+                    } else if c_ba == p_ba {
+                        ofi_num -= w * (cq_ba - q_ba) as f64;
+                    } else {
+                        ofi_num += w * q_ba as f64;
+                    }
+                    depth_den += w * cq_ba.max(0) as f64;
+                }
+            }
+        } else {
+            self.initialized = true;
+            for l in 0..5 {
+                depth_den += self.weights[l] * (bids[l].1.max(0) + asks[l].1.max(0)) as f64;
+            }
+        }
+        self.prev_bids = *bids;
+        self.prev_asks = *asks;
+        let norm = depth_den.max(1.0);
+        let raw = (ofi_num + 0.5 * trade_push) / norm;
+        self.ewma = (1.0 - self.alpha) * self.ewma + self.alpha * raw;
+        self.ewma
+    }
+}
+
 /// Tunable parameters for [`OfiMicroStrategy`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct OfiParams {
@@ -212,6 +322,8 @@ pub struct OfiParams {
     pub obi_weight: f64,
     pub entry_threshold: f64,
     pub size_mult: f64,
+    /// When `Some(lambda)`, use distance-weighted `L1..L5` OFI instead of `L1`-only.
+    pub depth_decay_lambda: Option<f64>,
 }
 
 impl Default for OfiParams {
@@ -223,6 +335,7 @@ impl Default for OfiParams {
             obi_weight: 0.20,
             entry_threshold: 0.08,
             size_mult: 1.2,
+            depth_decay_lambda: None,
         }
     }
 }
@@ -245,6 +358,7 @@ impl OfiParams {
                             obi_weight,
                             entry_threshold,
                             size_mult,
+                            depth_decay_lambda: None,
                         });
                     }
                 }
@@ -267,6 +381,7 @@ pub struct OfiMicroStrategy {
     next_id: u64,
     prev_bb: Option<(i64, i64)>,
     prev_ba: Option<(i64, i64)>,
+    ml_ofi: Option<MultiLevelOfi>,
     ofi_ewma: f64,
     active_bid: Option<(ClOrdId, Price)>,
     active_ask: Option<(ClOrdId, Price)>,
@@ -289,6 +404,9 @@ impl OfiMicroStrategy {
             next_id: 1,
             prev_bb: None,
             prev_ba: None,
+            ml_ofi: params
+                .depth_decay_lambda
+                .map(|lam| MultiLevelOfi::new(lam, params.ewma_alpha)),
             ofi_ewma: 0.0,
             active_bid: None,
             active_ask: None,
@@ -307,28 +425,6 @@ impl LiveStrategy for OfiMicroStrategy {
         oms: &Oms,
         out: &mut Vec<StrategyAction>,
     ) -> f64 {
-        let mut ofi = 0.0;
-        if let Some((p_bb, q_bb)) = self.prev_bb {
-            if snap.best_bid > p_bb {
-                ofi += snap.best_bid_qty as f64;
-            } else if snap.best_bid == p_bb {
-                ofi += (snap.best_bid_qty - q_bb) as f64;
-            } else {
-                ofi -= q_bb as f64;
-            }
-        }
-        if let Some((p_ba, q_ba)) = self.prev_ba {
-            if snap.best_ask < p_ba {
-                ofi -= snap.best_ask_qty as f64;
-            } else if snap.best_ask == p_ba {
-                ofi -= (snap.best_ask_qty - q_ba) as f64;
-            } else {
-                ofi += q_ba as f64;
-            }
-        }
-        self.prev_bb = Some((snap.best_bid, snap.best_bid_qty));
-        self.prev_ba = Some((snap.best_ask, snap.best_ask_qty));
-
         let trade_push = if snap.last_trade_px.is_some() {
             if snap.last_trade_is_buy {
                 snap.last_trade_qty as f64
@@ -338,9 +434,36 @@ impl LiveStrategy for OfiMicroStrategy {
         } else {
             0.0
         };
-        let norm = (snap.best_bid_qty + snap.best_ask_qty).max(1) as f64;
-        let a = self.params.ewma_alpha;
-        self.ofi_ewma = (1.0 - a) * self.ofi_ewma + a * ((ofi + 0.5 * trade_push) / norm);
+
+        if let Some(ml) = self.ml_ofi.as_mut() {
+            self.ofi_ewma = ml.update(&snap.top_bids, &snap.top_asks, trade_push);
+        } else {
+            let mut ofi = 0.0;
+            if let Some((p_bb, q_bb)) = self.prev_bb {
+                if snap.best_bid > p_bb {
+                    ofi += snap.best_bid_qty as f64;
+                } else if snap.best_bid == p_bb {
+                    ofi += (snap.best_bid_qty - q_bb) as f64;
+                } else {
+                    ofi -= q_bb as f64;
+                }
+            }
+            if let Some((p_ba, q_ba)) = self.prev_ba {
+                if snap.best_ask < p_ba {
+                    ofi -= snap.best_ask_qty as f64;
+                } else if snap.best_ask == p_ba {
+                    ofi -= (snap.best_ask_qty - q_ba) as f64;
+                } else {
+                    ofi += q_ba as f64;
+                }
+            }
+            self.prev_bb = Some((snap.best_bid, snap.best_bid_qty));
+            self.prev_ba = Some((snap.best_ask, snap.best_ask_qty));
+
+            let norm = (snap.best_bid_qty + snap.best_ask_qty).max(1) as f64;
+            let a = self.params.ewma_alpha;
+            self.ofi_ewma = (1.0 - a) * self.ofi_ewma + a * ((ofi + 0.5 * trade_push) / norm);
+        }
 
         let spread_usd = (snap.mid_usd - (snap.best_bid as f64) / 10f64.powi(i32::from(snap.pdec)))
             .abs()
@@ -971,6 +1094,322 @@ impl LiveStrategy for KalmanOuStrategy {
             0.2,
             out,
         );
+        signal
+    }
+
+    fn reset(&mut self) {
+        let params = self.params;
+        *self = Self::with_params(params);
+    }
+}
+
+/// Tunable parameters for [`OfiDefensiveMmStrategy`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DefensiveMmParams {
+    pub alpha_skew_bps: f64,
+    pub toxic_vpin_thresh: f64,
+    pub queue_depl_ratio: f64,
+    pub min_half_ticks: i64,
+    pub gamma_rel: f64,
+    pub kappa_rel: f64,
+    pub tau_ticks: f64,
+    pub vpin_alpha: f64,
+    pub ofi_alpha: f64,
+    pub toxic_sig_thresh: f64,
+    pub inv_flatten_btc: f64,
+    pub cross_sig_thresh: f64,
+    pub cooldown: u32,
+}
+
+impl Default for DefensiveMmParams {
+    fn default() -> Self {
+        Self {
+            alpha_skew_bps: 0.75,
+            toxic_vpin_thresh: 0.45,
+            queue_depl_ratio: 0.60,
+            min_half_ticks: 2,
+            gamma_rel: 5.0,
+            kappa_rel: 150_000.0,
+            tau_ticks: 300.0,
+            vpin_alpha: 0.25,
+            ofi_alpha: 0.20,
+            toxic_sig_thresh: 0.35,
+            inv_flatten_btc: 0.40,
+            cross_sig_thresh: 1.25,
+            cooldown: 1,
+        }
+    }
+}
+
+impl DefensiveMmParams {
+    /// Deterministic 54-config grid (`3 x 3 x 3 x 2`).
+    pub fn sweep_grid() -> Vec<Self> {
+        let mut out = Vec::with_capacity(54);
+        for &alpha_skew_bps in &[0.25, 0.75, 1.50] {
+            for &toxic_vpin_thresh in &[0.25, 0.45, 0.70] {
+                for &queue_depl_ratio in &[0.35, 0.60, 0.80] {
+                    for &min_half_ticks in &[1i64, 3i64] {
+                        out.push(Self {
+                            alpha_skew_bps,
+                            toxic_vpin_thresh,
+                            queue_depl_ratio,
+                            min_half_ticks,
+                            ..Self::default()
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "DMM(sk={:.2},vp={:.2},qd={:.2},ht={})",
+            self.alpha_skew_bps, self.toxic_vpin_thresh, self.queue_depl_ratio, self.min_half_ticks
+        )
+    }
+}
+
+/// 6. Alpha-skewed, toxic-flow & queue-depletion-defended market maker.
+pub struct OfiDefensiveMmStrategy {
+    params: DefensiveMmParams,
+    next_id: u64,
+    prev_mid: Option<f64>,
+    prev_bb: Option<(i64, i64)>,
+    prev_ba: Option<(i64, i64)>,
+    ewma_var: f64,
+    ofi_ewma: f64,
+    ewma_signed_vol: f64,
+    ewma_abs_vol: f64,
+    active_bid: Option<(ClOrdId, Price)>,
+    active_ask: Option<(ClOrdId, Price)>,
+    cooldown: u32,
+    bid_pull_cd: u32,
+    ask_pull_cd: u32,
+}
+
+impl Default for OfiDefensiveMmStrategy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OfiDefensiveMmStrategy {
+    pub fn new() -> Self {
+        Self::with_params(DefensiveMmParams::default())
+    }
+
+    pub fn with_params(params: DefensiveMmParams) -> Self {
+        Self {
+            params,
+            next_id: 1,
+            prev_mid: None,
+            prev_bb: None,
+            prev_ba: None,
+            ewma_var: 1e-8,
+            ofi_ewma: 0.0,
+            ewma_signed_vol: 0.0,
+            ewma_abs_vol: 0.0,
+            active_bid: None,
+            active_ask: None,
+            cooldown: 0,
+            bid_pull_cd: 0,
+            ask_pull_cd: 0,
+        }
+    }
+}
+
+impl LiveStrategy for OfiDefensiveMmStrategy {
+    fn id(&self) -> StrategyId {
+        StrategyId::OfiDefensiveMm
+    }
+
+    fn on_tick(
+        &mut self,
+        snap: &MarketSnapshot,
+        oms: &Oms,
+        out: &mut Vec<StrategyAction>,
+    ) -> f64 {
+        let scale = 10f64.powi(i32::from(snap.pdec));
+        let q_scale = 10f64.powi(i32::from(snap.qdec));
+
+        if let Some(pm) = self.prev_mid
+            && pm > 0.0
+        {
+            let ret = (snap.mid_usd - pm) / pm;
+            self.ewma_var = (0.94 * self.ewma_var + 0.06 * ret * ret).max(1e-10);
+        }
+        self.prev_mid = Some(snap.mid_usd);
+
+        // Compute Cont–Kukanov–Stoikov L1 OFI and BBO queue-depletion flags BEFORE overwriting prev BBO.
+        let mut ofi = 0.0;
+        let mut bid_depl = false;
+        if let Some((p_bb, q_bb)) = self.prev_bb {
+            if snap.best_bid > p_bb {
+                ofi += snap.best_bid_qty as f64;
+            } else if snap.best_bid == p_bb {
+                ofi += (snap.best_bid_qty - q_bb) as f64;
+                if q_bb > 0 && (snap.best_bid_qty as f64) <= (q_bb as f64) * self.params.queue_depl_ratio {
+                    bid_depl = true;
+                }
+            } else {
+                ofi -= q_bb as f64;
+                bid_depl = true;
+            }
+        }
+        let mut ask_depl = false;
+        if let Some((p_ba, q_ba)) = self.prev_ba {
+            if snap.best_ask < p_ba {
+                ofi -= snap.best_ask_qty as f64;
+            } else if snap.best_ask == p_ba {
+                ofi -= (snap.best_ask_qty - q_ba) as f64;
+                if q_ba > 0 && (snap.best_ask_qty as f64) <= (q_ba as f64) * self.params.queue_depl_ratio {
+                    ask_depl = true;
+                }
+            } else {
+                ofi += q_ba as f64;
+                ask_depl = true;
+            }
+        }
+        self.prev_bb = Some((snap.best_bid, snap.best_bid_qty));
+        self.prev_ba = Some((snap.best_ask, snap.best_ask_qty));
+
+        // Update volume-weighted VPIN-style EWMA signed trade-flow imbalance.
+        let trade_push = if snap.last_trade_px.is_some() && snap.last_trade_qty > 0 {
+            let s = if snap.last_trade_is_buy { 1.0 } else { -1.0 };
+            let qty = snap.last_trade_qty as f64;
+            let va = self.params.vpin_alpha;
+            self.ewma_signed_vol = (1.0 - va) * self.ewma_signed_vol + va * (s * qty);
+            self.ewma_abs_vol = (1.0 - va) * self.ewma_abs_vol + va * qty;
+            s * qty
+        } else {
+            self.ewma_signed_vol *= 0.99;
+            0.0
+        };
+        let vpin_imb = if self.ewma_abs_vol > 1e-9 {
+            (self.ewma_signed_vol / self.ewma_abs_vol).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let norm = (snap.best_bid_qty + snap.best_ask_qty).max(1) as f64;
+        let oa = self.params.ofi_alpha;
+        self.ofi_ewma = (1.0 - oa) * self.ofi_ewma + oa * ((ofi + 0.5 * trade_push) / norm);
+
+        let spread_usd = (((snap.best_ask - snap.best_bid).max(1) as f64) / scale).max(1e-6);
+        let micro_sig = ((snap.micro_usd - snap.mid_usd) / spread_usd).clamp(-1.0, 1.0);
+        let obi_sig = (snap.obi_ppm as f64 / 1_000_000.0).clamp(-1.0, 1.0);
+        let signal = (0.45 * self.ofi_ewma + 0.35 * micro_sig + 0.20 * obi_sig).clamp(-2.0, 2.0);
+
+        let bid_unsafe = bid_depl
+            || vpin_imb <= -self.params.toxic_vpin_thresh
+            || signal <= -self.params.toxic_sig_thresh;
+        let ask_unsafe = ask_depl
+            || vpin_imb >= self.params.toxic_vpin_thresh
+            || signal >= self.params.toxic_sig_thresh;
+
+        // Immediate toxic-flow / queue-depletion pull with short re-entry lockout
+        // so the strategy never instantly re-posts into the same sweep that triggered the pull.
+        if bid_unsafe {
+            cancel_side_order(&mut self.active_bid, oms, out);
+            self.bid_pull_cd = 2;
+        } else if self.bid_pull_cd > 0 {
+            self.bid_pull_cd -= 1;
+        }
+        if ask_unsafe {
+            cancel_side_order(&mut self.active_ask, oms, out);
+            self.ask_pull_cd = 2;
+        } else if self.ask_pull_cd > 0 {
+            self.ask_pull_cd -= 1;
+        }
+        let bid_blocked = bid_unsafe || self.bid_pull_cd > 0;
+        let ask_blocked = ask_unsafe || self.ask_pull_cd > 0;
+
+        let pos = oms.net_position();
+        let q_btc = (pos as f64) / q_scale;
+        let quote_qty = btc_to_lots(0.2, snap.qdec);
+        let max_pos = btc_to_lots(2.0, snap.qdec);
+
+        // Inventory-aware selective crossing when excess risk aligns with strong alpha.
+        if q_btc > self.params.inv_flatten_btc && signal < -self.params.cross_sig_thresh {
+            cancel_side_order(&mut self.active_bid, oms, out);
+            let qty = pos.min(quote_qty).max(1);
+            replace_side_order(
+                &mut self.active_ask,
+                &mut self.next_id,
+                oms,
+                Side::Ask,
+                snap.best_bid,
+                qty,
+                out,
+            );
+            return signal;
+        }
+        if q_btc < -self.params.inv_flatten_btc && signal > self.params.cross_sig_thresh {
+            cancel_side_order(&mut self.active_ask, oms, out);
+            let qty = (-pos).min(quote_qty).max(1);
+            replace_side_order(
+                &mut self.active_bid,
+                &mut self.next_id,
+                oms,
+                Side::Bid,
+                snap.best_ask,
+                qty,
+                out,
+            );
+            return signal;
+        }
+
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return signal;
+        }
+        self.cooldown = self.params.cooldown;
+
+        let mid_safe = snap.mid_usd.max(1.0);
+        let gamma = self.params.gamma_rel / mid_safe;
+        let kappa = self.params.kappa_rel / mid_safe;
+        let sigma_usd_sq = self.ewma_var * mid_safe * mid_safe;
+        let inv_skew_usd = (q_btc * gamma * sigma_usd_sq * self.params.tau_ticks)
+            .clamp(-10.0 / scale, 10.0 / scale);
+        let alpha_skew_usd = self.params.alpha_skew_bps * 1e-4 * mid_safe * signal;
+        let reservation_usd = snap.mid_usd + alpha_skew_usd - inv_skew_usd;
+        let opt_spread_usd = (gamma * sigma_usd_sq * self.params.tau_ticks
+            + (2.0 / gamma) * (1.0 + gamma / kappa).ln())
+        .max(2.0 / scale);
+        let min_ht = self.params.min_half_ticks.max(1) as f64;
+        let half_ticks = (0.5 * opt_spread_usd * scale).round().clamp(min_ht, 15.0) as i64;
+        let res_ticks = (reservation_usd * scale).round() as i64;
+
+        let bid_px = (res_ticks - half_ticks).clamp(snap.best_bid - 15, snap.best_bid);
+        let ask_px = (res_ticks + half_ticks).clamp(snap.best_ask, snap.best_ask + 15);
+
+        if !bid_blocked && pos < max_pos {
+            let qty = quote_qty.min(max_pos - pos);
+            replace_side_order(
+                &mut self.active_bid,
+                &mut self.next_id,
+                oms,
+                Side::Bid,
+                bid_px,
+                qty,
+                out,
+            );
+        }
+        if !ask_blocked && pos > -max_pos {
+            let qty = quote_qty.min(max_pos + pos);
+            replace_side_order(
+                &mut self.active_ask,
+                &mut self.next_id,
+                oms,
+                Side::Ask,
+                ask_px,
+                qty,
+                out,
+            );
+        }
+
         signal
     }
 

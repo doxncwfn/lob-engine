@@ -1,3 +1,5 @@
+#[cfg(any(feature = "native-io", feature = "wasm-parse"))]
+pub mod alpaca;
 pub mod binance;
 #[cfg(any(feature = "native-io", feature = "wasm-parse"))]
 pub mod coinbase;
@@ -13,6 +15,11 @@ pub mod recorder;
 pub mod runner;
 pub mod traits;
 
+#[cfg(any(feature = "native-io", feature = "wasm-parse"))]
+pub use alpaca::{
+    AlpacaAdapter, AlpacaBookEmitter, AlpacaFeed, AlpacaQuote, AlpacaTrade, AlpacaWsMessage,
+    parse_rfc3339_ns,
+};
 pub use binance::{
     BinanceSyncFsm, FastBinanceFrame, FastScanError, FsmAction, SyncState, parse_scaled_bytes,
     scan_binance_frame,
@@ -33,5 +40,5 @@ pub use hyperliquid::HyperliquidAdapter;
 pub use itch::{ItchError, L3Event, apply_itch_event, parse_itch_framed, parse_itch_message};
 pub use recorder::{EventRecorder, NoopRecorder, VecRecorder};
 #[cfg(feature = "native-io")]
-pub use runner::{FeedIoStats, run_binance_feed, run_hyperliquid_feed};
+pub use runner::{FeedIoStats, run_alpaca_feed, run_binance_feed, run_hyperliquid_feed};
 pub use traits::{ParsedWsMessage, RawDepthDelta, RawDepthSnapshot, RawTrade, VenueAdapter};

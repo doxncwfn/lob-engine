@@ -1,8 +1,8 @@
 use crate::research::{ResearchConfig, run_single_strategy};
 use crate::stats::{StatsSnapshot, compute_dsr, expected_max_sr_benchmark};
 use crate::strategies::{
-    AsParams, AvellanedaStoikovStrategy, KalmanOuStrategy, KalmanParams, LiveStrategy,
-    OfiMicroStrategy, OfiParams,
+    AsParams, AvellanedaStoikovStrategy, DefensiveMmParams, KalmanOuStrategy, KalmanParams,
+    LiveStrategy, OfiDefensiveMmStrategy, OfiMicroStrategy, OfiParams,
 };
 use lob_core::NormalizedEvent;
 #[cfg(feature = "parallel")]
@@ -69,6 +69,7 @@ pub enum SweepTarget {
     Ofi,
     AvellanedaStoikov,
     Kalman,
+    DefensiveMm,
     All,
 }
 
@@ -77,6 +78,7 @@ enum SweepSpec {
     Ofi(OfiParams),
     As(AsParams),
     Kalman(KalmanParams),
+    DefensiveMm(DefensiveMmParams),
 }
 
 impl SweepSpec {
@@ -85,6 +87,7 @@ impl SweepSpec {
             Self::Ofi(p) => p.label(),
             Self::As(p) => p.label(),
             Self::Kalman(p) => p.label(),
+            Self::DefensiveMm(p) => p.label(),
         }
     }
 
@@ -93,6 +96,7 @@ impl SweepSpec {
             Self::Ofi(p) => Box::new(OfiMicroStrategy::with_params(p)),
             Self::As(p) => Box::new(AvellanedaStoikovStrategy::with_params(p)),
             Self::Kalman(p) => Box::new(KalmanOuStrategy::with_params(p)),
+            Self::DefensiveMm(p) => Box::new(OfiDefensiveMmStrategy::with_params(p)),
         }
     }
 }
@@ -499,10 +503,22 @@ fn build_sweep_specs(target: SweepTarget) -> Vec<SweepSpec> {
         SweepTarget::Kalman => {
             specs.extend(KalmanParams::sweep_grid().into_iter().map(SweepSpec::Kalman));
         }
+        SweepTarget::DefensiveMm => {
+            specs.extend(
+                DefensiveMmParams::sweep_grid()
+                    .into_iter()
+                    .map(SweepSpec::DefensiveMm),
+            );
+        }
         SweepTarget::All => {
             specs.extend(OfiParams::sweep_grid().into_iter().map(SweepSpec::Ofi));
             specs.extend(AsParams::sweep_grid().into_iter().map(SweepSpec::As));
             specs.extend(KalmanParams::sweep_grid().into_iter().map(SweepSpec::Kalman));
+            specs.extend(
+                DefensiveMmParams::sweep_grid()
+                    .into_iter()
+                    .map(SweepSpec::DefensiveMm),
+            );
         }
     }
     specs
@@ -580,6 +596,259 @@ pub fn run_parameter_sweep(
         cscv,
         dsr,
         ranked_trials,
+    }
+}
+
+/// Multi-regime purged & embargoed validation report with Leave-One-Regime-Out (`LORO`) OOS SR.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiRegimeSweepReport {
+    pub n_regimes: usize,
+    pub regime_bar_counts: Vec<usize>,
+    pub sweep: SweepReport,
+    /// Mean OOS Sharpe of the IS-winning config across all Leave-One-Regime-Out folds.
+    pub loro_selected_oos_sr: Option<f64>,
+    /// Per-trial mean OOS Sharpe across all Leave-One-Regime-Out folds (indexed by `grid_idx`).
+    pub per_trial_loro_oos_sr: Vec<Option<f64>>,
+}
+
+/// Runs parameter sweep across multiple independent `.lobe` captures, cleanly resetting book,
+/// OMS, and strategy state at every capture boundary and injecting hard purge/embargo gaps
+/// so zero label overlap leaks across regimes.
+pub fn run_multi_regime_sweep(
+    event_streams: &[&[NormalizedEvent]],
+    target: SweepTarget,
+    research_cfg: &ResearchConfig,
+    split_cfg: SplitConfig,
+) -> MultiRegimeSweepReport {
+    let specs = build_sweep_specs(target);
+    let k_trials = specs.len();
+    let n_regimes = event_streams.len();
+
+    let mut combined_returns: Vec<Vec<f64>> = vec![Vec::new(); k_trials];
+    let mut combined_ts_ns: Vec<u64> = Vec::new();
+    let mut combined_event_idx: Vec<usize> = Vec::new();
+    let mut regime_ranges: Vec<(usize, usize)> = Vec::with_capacity(n_regimes);
+    let mut regime_bar_counts: Vec<usize> = Vec::with_capacity(n_regimes);
+
+    let mut total_fills = vec![0u64; k_trials];
+    let mut total_maker_fills = vec![0u64; k_trials];
+    let mut total_gross = vec![0.0f64; k_trials];
+    let mut total_net = vec![0.0f64; k_trials];
+    let mut ts_offset = 0u64;
+    let mut event_offset = 0usize;
+
+    for stream in event_streams {
+        let eval_spec = |spec: &SweepSpec| {
+            run_single_strategy(spec.build(), spec.label(), stream, research_cfg)
+        };
+        #[cfg(feature = "parallel")]
+        let reports: Vec<_> = specs.par_iter().map(eval_spec).collect();
+        #[cfg(not(feature = "parallel"))]
+        let reports: Vec<_> = specs.iter().map(eval_spec).collect();
+
+        let min_bars = reports
+            .iter()
+            .map(|r| r.bar_returns.len().min(r.bar_ts_ns.len()).min(r.bar_event_idx.len()))
+            .min()
+            .unwrap_or(0);
+        let start = combined_ts_ns.len();
+        if let Some(first) = reports.first()
+            && min_bars > 0
+        {
+            let t0 = first.bar_ts_ns[0];
+            for &t in &first.bar_ts_ns[..min_bars] {
+                combined_ts_ns.push(ts_offset.saturating_add(t.saturating_sub(t0)));
+            }
+            for &e in &first.bar_event_idx[..min_bars] {
+                combined_event_idx.push(event_offset.saturating_add(e));
+            }
+            ts_offset = combined_ts_ns
+                .last()
+                .copied()
+                .unwrap_or(ts_offset)
+                .saturating_add(split_cfg.purge_ns.saturating_add(1_000_000_000_000));
+            event_offset = combined_event_idx
+                .last()
+                .copied()
+                .unwrap_or(event_offset)
+                .saturating_add(split_cfg.embargo_events.saturating_add(10_000));
+        }
+        regime_ranges.push((start, start + min_bars));
+        regime_bar_counts.push(min_bars);
+
+        for (k, rep) in reports.iter().enumerate() {
+            combined_returns[k].extend_from_slice(&rep.bar_returns[..min_bars]);
+            total_fills[k] += rep.stats.fills;
+            total_maker_fills[k] += rep.stats.maker_fills;
+            total_gross[k] += rep.stats.gross_pnl_usd;
+            total_net[k] += rep.stats.net_pnl_usd;
+        }
+    }
+
+    let cscv = compute_cscv_pbo(
+        &combined_returns,
+        &combined_ts_ns,
+        &combined_event_idx,
+        split_cfg,
+    );
+
+    // Compute per-trial summary stats on the concatenated returns for true multi-trial DSR(K).
+    let synth_stats: Vec<StatsSnapshot> = combined_returns
+        .iter()
+        .enumerate()
+        .map(|(k, rets)| {
+            let n = rets.len();
+            let (sr_bar, skew, excess_kurt, nw_t_stat) = if n >= 60 {
+                let nf = n as f64;
+                let mean = rets.iter().sum::<f64>() / nf;
+                let mut m2 = 0.0;
+                let mut m3 = 0.0;
+                let mut m4 = 0.0;
+                for &r in rets {
+                    let d = r - mean;
+                    let d2 = d * d;
+                    m2 += d2;
+                    m3 += d2 * d;
+                    m4 += d2 * d2;
+                }
+                let g0 = m2 / nf;
+                if g0 > 1e-18 {
+                    let sr = mean / (m2 / (nf - 1.0)).sqrt();
+                    let sk = (m3 / nf) / g0.powf(1.5);
+                    let ek = (m4 / nf) / (g0 * g0) - 3.0;
+                    let lag = ((4.0 * (nf / 100.0).powf(2.0 / 9.0)).floor() as usize)
+                        .clamp(1, n.saturating_sub(2));
+                    // Sum HAC autocovariances strictly within each independent regime so
+                    // disconnected capture boundaries never contaminate Newey-West SE.
+                    let mut v_nw = g0;
+                    for l in 1..=lag {
+                        let w = 1.0 - (l as f64 / (lag as f64 + 1.0));
+                        let mut cov = 0.0;
+                        for &(rs, re) in &regime_ranges {
+                            if re > rs + l {
+                                for i in (rs + l)..re {
+                                    cov += (rets[i] - mean) * (rets[i - l] - mean);
+                                }
+                            }
+                        }
+                        v_nw += 2.0 * w * (cov / nf);
+                    }
+                    let nw = (v_nw > 1e-18).then_some(mean / (v_nw / nf).sqrt());
+                    (Some(sr), sk, ek, nw)
+                } else {
+                    (None, 0.0, 0.0, None)
+                }
+            } else {
+                (None, 0.0, 0.0, None)
+            };
+            let maker_pct = if total_fills[k] > 0 {
+                (total_maker_fills[k] as f64 / total_fills[k] as f64) * 100.0
+            } else {
+                0.0
+            };
+            StatsSnapshot {
+                bars: n,
+                gross_pnl_usd: total_gross[k],
+                net_pnl_usd: total_net[k],
+                fills: total_fills[k],
+                maker_fills: total_maker_fills[k],
+                maker_pct,
+                sr_bar,
+                skew,
+                excess_kurt,
+                nw_t_stat,
+                ..StatsSnapshot::default()
+            }
+        })
+        .collect();
+    let stat_refs: Vec<&StatsSnapshot> = synth_stats.iter().collect();
+    let dsr = compute_multi_trial_dsr(&stat_refs);
+
+    // Leave-One-Regime-Out (LORO) cross-regime OOS validation.
+    let mut loro_sel_vals = Vec::new();
+    let mut loro_sum = vec![0.0f64; k_trials];
+    let mut loro_cnt = 0usize;
+    if n_regimes >= 2 {
+        for held_out in 0..n_regimes {
+            let (hs, he) = regime_ranges[held_out];
+            if he.saturating_sub(hs) < 5 {
+                continue;
+            }
+            let oos_idx: Vec<usize> = (hs..he).collect();
+            let mut is_idx = Vec::new();
+            for (r, &(rs, re)) in regime_ranges.iter().enumerate() {
+                if r != held_out {
+                    is_idx.extend(rs..re);
+                }
+            }
+            if is_idx.len() < 5 {
+                continue;
+            }
+            let mut best_k = 0usize;
+            let mut best_is = f64::NEG_INFINITY;
+            for (k, rets) in combined_returns.iter().enumerate() {
+                let sr = subset_sharpe(rets, &is_idx);
+                if sr > best_is {
+                    best_is = sr;
+                    best_k = k;
+                }
+            }
+            for (k, rets) in combined_returns.iter().enumerate() {
+                let osr = subset_sharpe(rets, &oos_idx);
+                loro_sum[k] += osr;
+                if k == best_k {
+                    loro_sel_vals.push(osr);
+                }
+            }
+            loro_cnt += 1;
+        }
+    }
+    let loro_selected_oos_sr =
+        (!loro_sel_vals.is_empty()).then(|| loro_sel_vals.iter().sum::<f64>() / loro_sel_vals.len() as f64);
+    let per_trial_loro_oos_sr = loro_sum
+        .into_iter()
+        .map(|s| (loro_cnt > 0).then_some(s / loro_cnt as f64))
+        .collect();
+
+    let mut ranked_trials: Vec<SweepTrialSummary> = specs
+        .iter()
+        .enumerate()
+        .map(|(grid_idx, spec)| {
+            let st = &synth_stats[grid_idx];
+            SweepTrialSummary {
+                grid_idx,
+                label: spec.label(),
+                fills: st.fills,
+                maker_pct: st.maker_pct,
+                gross_pnl_usd: st.gross_pnl_usd,
+                net_pnl_usd: st.net_pnl_usd,
+                is_sr_bar: st.sr_bar.unwrap_or(0.0),
+                cscv_oos_sr: cscv.per_trial_mean_oos_sr[grid_idx],
+                wf_oos_sr: cscv.per_trial_wf_oos_sr[grid_idx],
+                nw_t: st.nw_t_stat,
+                dsr_k: dsr.dsr_by_trial[grid_idx],
+            }
+        })
+        .collect();
+    ranked_trials.sort_by(|a, b| {
+        b.is_sr_bar
+            .total_cmp(&a.is_sr_bar)
+            .then_with(|| a.grid_idx.cmp(&b.grid_idx))
+    });
+
+    MultiRegimeSweepReport {
+        n_regimes,
+        regime_bar_counts,
+        sweep: SweepReport {
+            target,
+            k_trials,
+            split_cfg,
+            cscv,
+            dsr,
+            ranked_trials,
+        },
+        loro_selected_oos_sr,
+        per_trial_loro_oos_sr,
     }
 }
 
@@ -753,5 +1022,48 @@ mod tests {
             assert_eq!(a.cscv_oos_sr.to_bits(), b.cscv_oos_sr.to_bits());
             assert_eq!(a.dsr_k.to_bits(), b.dsr_k.to_bits());
         }
+    }
+
+    #[test]
+    fn multi_regime_sweep_resets_state_and_computes_loro() {
+        let bytes = include_bytes!("../../ui-gpui/assets/sample_capture.lobe");
+        let events: Vec<NormalizedEvent> = RkyvZstdReader::new(Cursor::new(bytes.as_slice()))
+            .expect("open sample")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("decode sample");
+
+        let rcfg = ResearchConfig::default();
+        let scfg = SplitConfig {
+            n_blocks: 8,
+            purge_bars: 10,
+            purge_ns: 0,
+            embargo_events: 200,
+        };
+        let streams = [events.as_slice(), events.as_slice()];
+        let m1 = run_multi_regime_sweep(&streams, SweepTarget::Ofi, &rcfg, scfg);
+        let m2 = run_multi_regime_sweep(&streams, SweepTarget::Ofi, &rcfg, scfg);
+
+        assert_eq!(m1.n_regimes, 2);
+        assert_eq!(m1.regime_bar_counts.len(), 2);
+        assert_eq!(m1.regime_bar_counts[0], m1.regime_bar_counts[1]);
+        assert!(m1.loro_selected_oos_sr.is_some());
+        assert_eq!(
+            m1.loro_selected_oos_sr.unwrap().to_bits(),
+            m2.loro_selected_oos_sr.unwrap().to_bits()
+        );
+        assert_eq!(m1.sweep.cscv.pbo.to_bits(), m2.sweep.cscv.pbo.to_bits());
+        assert_eq!(m1.sweep.dsr.sr_benchmark.to_bits(), m2.sweep.dsr.sr_benchmark.to_bits());
+
+        // 15 Unix-epoch (~1.7e18 ns) regimes must never saturate u64::MAX under purge_ns.
+        let many_streams = vec![events.as_slice(); 15];
+        let scfg_purge = SplitConfig {
+            n_blocks: 8,
+            purge_bars: 10,
+            purge_ns: 1_000_000_000,
+            embargo_events: 200,
+        };
+        let m15 = run_multi_regime_sweep(&many_streams, SweepTarget::Ofi, &rcfg, scfg_purge);
+        assert_eq!(m15.n_regimes, 15);
+        assert_eq!(m15.sweep.cscv.valid_splits, 70);
     }
 }

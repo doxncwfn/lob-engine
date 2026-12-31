@@ -1,3 +1,5 @@
+.env
+
 /target
 /crates/ui-gpui/dist
 dhat-heap.json

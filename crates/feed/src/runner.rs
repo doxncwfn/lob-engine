@@ -1,3 +1,4 @@
+use crate::alpaca::{AlpacaAdapter, AlpacaBookEmitter, AlpacaWsMessage};
 use crate::binance::{BinanceSyncFsm, BinanceUsdmAdapter, FsmAction};
 use crate::error::FeedError;
 use crate::hyperliquid::{HyperliquidAdapter, emit_snapshot_events, trade_to_event};
@@ -349,6 +350,146 @@ pub async fn run_hyperliquid_feed(
             if !out.is_empty() {
                 push_events(&out, tx, recorder, &mut stats, &stop).await;
             }
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Runs the live Alpaca Market Data v2 WebSocket (`trades` + L1 `quotes`) feed loop.
+/// Credentials are passed at runtime from env vars and never logged.
+pub async fn run_alpaca_feed(
+    adapter: &AlpacaAdapter,
+    api_key: &str,
+    api_secret: &str,
+    tx: &mut EventProducer,
+    recorder: &mut impl EventRecorder,
+    stop: Arc<AtomicBool>,
+) -> Result<FeedIoStats, FeedError> {
+    let ws_url = adapter.ws_url();
+    let sub_msg = adapter.subscribe_message();
+    let symbol_id = adapter.spec().symbol_id;
+
+    let mut stats = FeedIoStats::default();
+    let mut emitter = AlpacaBookEmitter::new(symbol_id);
+    let mut out = Vec::with_capacity(64);
+    let mut backoff_ms = 500u64;
+
+    while !stop.load(Ordering::Relaxed) {
+        let (ws_stream, _) = match connect_async(ws_url).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!("alpaca ws connect error: {e}");
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(10_000);
+                continue;
+            }
+        };
+        let (mut write, mut read) = ws_stream.split();
+        out.clear();
+        emitter.reset(now_ns(), &mut out);
+        push_events(&out, tx, recorder, &mut stats, &stop).await;
+
+        let mut authed = false;
+        let mut auth_sent = false;
+        let mut subscribed = false;
+
+        'ws_loop: while !stop.load(Ordering::Relaxed) {
+            let next_msg = tokio::time::timeout(Duration::from_secs(5), read.next()).await;
+            let msg = match next_msg {
+                Ok(Some(Ok(m))) => m,
+                Ok(Some(Err(e))) => {
+                    warn!("alpaca ws read error: {e}");
+                    stats.resyncs += 1;
+                    break 'ws_loop;
+                }
+                Ok(None) => {
+                    stats.resyncs += 1;
+                    break 'ws_loop;
+                }
+                Err(_) => continue,
+            };
+
+            let text = match msg {
+                Message::Text(t) => t,
+                Message::Ping(payload) => {
+                    if let Err(e) = write.send(Message::Pong(payload)).await {
+                        warn!("alpaca pong send error: {e}");
+                        stats.resyncs += 1;
+                        break 'ws_loop;
+                    }
+                    continue;
+                }
+                Message::Close(_) => {
+                    warn!("alpaca ws closed by remote");
+                    stats.resyncs += 1;
+                    break 'ws_loop;
+                }
+                _ => continue,
+            };
+            stats.ws_frames += 1;
+            let parsed = match adapter.parse_ws_frame(&text, now_ns()) {
+                Ok(p) => p,
+                Err(e) => {
+                    stats.parse_errors += 1;
+                    warn!("alpaca parse error: {e}");
+                    continue;
+                }
+            };
+
+            out.clear();
+            for item in parsed {
+                match item {
+                    AlpacaWsMessage::Connected => {
+                        if !auth_sent {
+                            let auth = adapter.auth_message(api_key, api_secret);
+                            if let Err(e) = write.send(Message::Text(auth.into())).await {
+                                warn!("alpaca auth send error: {e}");
+                                stats.resyncs += 1;
+                                break 'ws_loop;
+                            }
+                            auth_sent = true;
+                        }
+                    }
+                    AlpacaWsMessage::Authenticated => {
+                        authed = true;
+                        backoff_ms = 500;
+                        if !subscribed {
+                            if let Err(e) = write.send(Message::Text(sub_msg.clone().into())).await {
+                                warn!("alpaca subscribe send error: {e}");
+                                stats.resyncs += 1;
+                                break 'ws_loop;
+                            }
+                            subscribed = true;
+                        }
+                    }
+                    AlpacaWsMessage::Subscribed => {
+                        debug!("alpaca subscription confirmed");
+                    }
+                    AlpacaWsMessage::Error { code, msg } => {
+                        if !authed {
+                            return Err(FeedError::Protocol(format!(
+                                "alpaca auth error {code}: {msg}"
+                            )));
+                        }
+                        warn!(code, "alpaca stream error: {msg}");
+                    }
+                    AlpacaWsMessage::Quote(q) => {
+                        emitter.on_quote(&q, &mut out);
+                    }
+                    AlpacaWsMessage::Trade(t) => {
+                        emitter.on_trade(&t, &mut out);
+                    }
+                    AlpacaWsMessage::Ignored => {}
+                }
+            }
+            if !out.is_empty() {
+                push_events(&out, tx, recorder, &mut stats, &stop).await;
+            }
+        }
+        if !stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(10_000);
         }
     }
 

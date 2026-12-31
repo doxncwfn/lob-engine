@@ -90,4 +90,5 @@ pub enum Venue {
     BinanceUsdm = 0,
     Hyperliquid = 1,
     Replay = 2,
+    Alpaca = 3,
 }

@@ -2,9 +2,12 @@ use lob_engine::book::{FlatBook, L2Book, event_channel};
 use lob_engine::core::{Price, Qty, Side, SymbolId, Venue};
 use lob_engine::feed::hyperliquid::trade_to_event;
 use lob_engine::feed::{
-    BinanceSyncFsm, BinanceUsdmAdapter, FeedEngineConsumer, FsmAction, HyperliquidAdapter,
-    InstrumentSpec, ParsedWsMessage, SyncState, VenueAdapter, emit_snapshot_events,
+    AlpacaAdapter, AlpacaBookEmitter, AlpacaFeed, AlpacaWsMessage, BinanceSyncFsm,
+    BinanceUsdmAdapter, FeedEngineConsumer, FsmAction, HyperliquidAdapter, InstrumentSpec,
+    ParsedWsMessage, SyncState, VenueAdapter, emit_snapshot_events,
 };
+use lob_engine::replay::{RkyvZstdReader, RkyvZstdRecorder};
+use lob_strategy::{ResearchConfig, run_latency_decay_sweep, run_markout_analysis, StrategyId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -192,4 +195,76 @@ fn hyperliquid_adapter_through_spsc_engine() {
     assert_eq!(consumer.book().last_update_id(), 5000);
     assert_eq!(consumer.stats().snapshots_applied, 1);
     assert_eq!(consumer.stats().trades_seen, 2);
+}
+
+#[test]
+fn alpaca_adapter_spsc_lobe_and_research_e2e() {
+    let spec = InstrumentSpec::new(SymbolId(3), "SPY", 2, 0);
+    let adapter = AlpacaAdapter::new(spec, AlpacaFeed::Iex).unwrap();
+    let mut emitter = AlpacaBookEmitter::new(SymbolId(3));
+    let mut out = Vec::new();
+    let mut raw_events = Vec::new();
+
+    // Gap-up and gap-down L1 quotes (round lots -> x100 shares) + trades spanning >200ms.
+    let frames = [
+        r#"[{"T":"q","S":"SPY","bp":590.10,"bs":4,"ap":590.12,"as":7,"t":"2026-12-30T14:30:00.000000000Z"}]"#,
+        r#"[{"T":"t","S":"SPY","i":1,"p":590.12,"s":100,"t":"2026-12-30T14:30:00.050000000Z"}]"#,
+        r#"[{"T":"q","S":"SPY","bp":590.50,"bs":5,"ap":590.54,"as":6,"t":"2026-12-30T14:30:00.120000000Z"}]"#,
+        r#"[{"T":"t","S":"SPY","i":2,"p":590.50,"s":150,"t":"2026-12-30T14:30:00.180000000Z"}]"#,
+        r#"[{"T":"q","S":"SPY","bp":589.80,"bs":3,"ap":589.85,"as":8,"t":"2026-12-30T14:30:00.260000000Z"}]"#,
+        r#"[{"T":"t","S":"SPY","i":3,"p":589.80,"s":200,"t":"2026-12-30T14:30:00.320000000Z"}]"#,
+        r#"[{"T":"q","S":"SPY","bp":589.90,"bs":4,"ap":589.94,"as":5,"t":"2026-12-30T14:30:00.450000000Z"}]"#,
+    ];
+    for (idx, raw) in frames.iter().enumerate() {
+        out.clear();
+        for msg in adapter.parse_ws_frame(raw, 1_700_000_000_000_000_000 + idx as u64).unwrap() {
+            match msg {
+                AlpacaWsMessage::Quote(q) => {
+                    assert!(emitter.on_quote(&q, &mut out));
+                }
+                AlpacaWsMessage::Trade(t) => emitter.on_trade(&t, &mut out),
+                _ => {}
+            }
+        }
+        raw_events.extend_from_slice(&out);
+    }
+
+    // Drive through lock-free SPSC ring buffer into FeedEngineConsumer<FlatBook<5>>.
+    let (mut tx, rx) = event_channel(256);
+    let mut consumer = FeedEngineConsumer::new(FlatBook::<5>::with_window(32_768), rx);
+    push_all(&mut tx, &raw_events);
+    while consumer.poll_batch() > 0 {}
+    assert_eq!(consumer.stats().cross_resets, 0);
+    assert_eq!(consumer.stats().trades_seen, 3);
+    assert_eq!(consumer.book().best_bid().unwrap().price, Price(58_990));
+    assert_eq!(consumer.book().best_bid().unwrap().qty, Qty(400));
+    assert_eq!(consumer.book().best_ask().unwrap().price, Price(58_994));
+    assert_eq!(consumer.book().best_ask().unwrap().qty, Qty(500));
+
+    // Round-trip through LOBE0001 rkyv + zstd codec preserving Venue::Alpaca.
+    let mut buf = Vec::new();
+    {
+        let mut rec = RkyvZstdRecorder::new(&mut buf, 64, 3).unwrap();
+        for ev in &raw_events {
+            rec.push(ev).unwrap();
+        }
+        rec.finish().unwrap();
+    }
+    let decoded: Vec<_> = RkyvZstdReader::new(std::io::Cursor::new(buf))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(decoded.len(), raw_events.len());
+    assert!(decoded.iter().all(|e| e.venue == Venue::Alpaca));
+
+    // Drive decoded equity capture directly through markout & latency-decay research pipelines.
+    let cfg = ResearchConfig {
+        price_decimals: 2,
+        qty_decimals: 0,
+        ..ResearchConfig::default()
+    };
+    let mk = run_markout_analysis(&decoded, &cfg);
+    assert_eq!(mk.len(), StrategyId::RESEARCH_ALL.len());
+    let ld = run_latency_decay_sweep(&decoded, &[StrategyId::OfiMicro, StrategyId::OfiDefensiveMm], &[0, 1_000], &cfg);
+    assert_eq!(ld.len(), 2);
 }
