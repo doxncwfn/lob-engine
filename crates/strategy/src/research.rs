@@ -540,6 +540,7 @@ pub fn run_single_strategy(
                         }
                         exch_bids.clear();
                         exch_asks.clear();
+                        fill_sim.on_book_snapshot(&exch_book);
                         if let Some(mid) = book_mid_usd(&exch_book, p_scale) {
                             markout.on_mid(now_ns, mid);
                         }
@@ -641,6 +642,7 @@ pub fn run_single_strategy(
                             }
                             strat_bids.clear();
                             strat_asks.clear();
+                            should_step = true;
                         }
                         EventKind::BookDelta => {
                             if has_batch_flags {
@@ -674,6 +676,9 @@ pub fn run_single_strategy(
                     }
                 } else {
                     match ev.kind {
+                        EventKind::SnapshotEnd => {
+                            should_step = true;
+                        }
                         EventKind::BookDelta => {
                             if has_batch_flags {
                                 if ev.is_last_in_batch() {
@@ -790,6 +795,9 @@ pub fn run_single_strategy(
         stats.bar_secs = (elapsed_secs / (bar_ts_ns.len() - 1) as f64).max(0.05);
     }
 
+    if let Some(mid) = book_mid_usd(&exch_book, p_scale) {
+        stats.update_mark_mid(mid, strategy.extra_mtm_pnl());
+    }
     let bar_returns: Vec<f64> = stats.bar_returns().iter().copied().collect();
     let stats_snap = stats.snapshot(0.0);
     let markout_summary = markout.summary();

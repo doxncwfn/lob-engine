@@ -465,10 +465,8 @@ impl LiveStrategy for OfiMicroStrategy {
             self.ofi_ewma = (1.0 - a) * self.ofi_ewma + a * ((ofi + 0.5 * trade_push) / norm);
         }
 
-        let spread_usd = (snap.mid_usd - (snap.best_bid as f64) / 10f64.powi(i32::from(snap.pdec)))
-            .abs()
-            .max(1e-4)
-            * 2.0;
+        let p_scale = 10f64.powi(i32::from(snap.pdec));
+        let spread_usd = (((snap.best_ask - snap.best_bid).max(1) as f64) / p_scale).max(1e-9);
         let micro_sig = ((snap.micro_usd - snap.mid_usd) / spread_usd).clamp(-1.0, 1.0);
         let obi_sig = (snap.obi_ppm as f64 / 1_000_000.0).clamp(-1.0, 1.0);
         let signal = (self.params.ofi_weight * self.ofi_ewma
@@ -615,7 +613,7 @@ impl LiveStrategy for AvellanedaStoikovStrategy {
         let q_btc = (oms.net_position() as f64) / 10f64.powi(i32::from(snap.qdec));
         // `ewma_var` is per-tick return variance; express horizon in matching ticks (~24s-60s).
         let tau_ticks = self.params.tau_ticks;
-        let mid_safe = snap.mid_usd.max(1.0);
+        let mid_safe = snap.mid_usd.max(1e-6);
         let gamma = self.gamma_rel / mid_safe;
         let kappa = self.kappa_rel / mid_safe;
         let sigma_usd_sq = self.ewma_var * mid_safe * mid_safe;
@@ -746,7 +744,7 @@ impl LiveStrategy for IchimokuRegimeStrategy {
         let span_b = self.midpoint_at(kumo_end, 52);
         let kumo_mid = 0.5 * (span_a + span_b);
         let p_scale = 10f64.powi(i32::from(snap.pdec));
-        let ba_spread_usd = (((snap.best_ask - snap.best_bid).max(1) as f64) / p_scale).max(0.10);
+        let ba_spread_usd = (((snap.best_ask - snap.best_bid).max(1) as f64) / p_scale).max(1e-9);
 
         let trend_sig = ((tenkan - kijun) / ba_spread_usd).clamp(-2.0, 2.0);
         let dist_kumo = ((mid_usd - kumo_mid) / ba_spread_usd).clamp(-2.0, 2.0);
@@ -1060,7 +1058,7 @@ impl LiveStrategy for KalmanOuStrategy {
         self.cum_v = self.cum_v * 0.992 + vol;
         let vwap = self.cum_pv / self.cum_v.max(1.0);
         let p_scale = 10f64.powi(i32::from(snap.pdec));
-        let ba_spread_usd = (((snap.best_ask - snap.best_bid).max(1) as f64) / p_scale).max(0.20);
+        let ba_spread_usd = (((snap.best_ask - snap.best_bid).max(1) as f64) / p_scale).max(1e-9);
         // Scale-invariant spread relative to top-of-book bid-ask width.
         let spread = ((snap.micro_usd - vwap) / ba_spread_usd).clamp(-10.0, 10.0);
 
@@ -1367,7 +1365,7 @@ impl LiveStrategy for OfiDefensiveMmStrategy {
         }
         self.cooldown = self.params.cooldown;
 
-        let mid_safe = snap.mid_usd.max(1.0);
+        let mid_safe = snap.mid_usd.max(1e-6);
         let gamma = self.params.gamma_rel / mid_safe;
         let kappa = self.params.kappa_rel / mid_safe;
         let sigma_usd_sq = self.ewma_var * mid_safe * mid_safe;

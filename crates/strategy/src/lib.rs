@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod leadlag;
 pub mod markout;
 pub mod overfit;
 pub mod research;
@@ -6,6 +7,13 @@ pub mod stats;
 pub mod strategies;
 
 pub use arena::{ArenaSnapshot, LaneSnapshot, StrategyArena};
+pub use leadlag::{
+    CrossVenueDefensiveMmStrategy, CrossVenueLeadLagReport, CrossVenueMmParams,
+    DEFAULT_LEAD_LAG_HORIZONS_NS, DEFAULT_LEAD_LAG_LABELS, LeadLagDirectionReport,
+    LeadLagHorizonStats, LeaderSignalState, analyze_cross_venue_lead_lag,
+    run_cross_venue_fee_sweep, run_cross_venue_latency_decay, run_cross_venue_strategy,
+    run_cross_venue_sweep, run_single_venue_on_laggard,
+};
 pub use markout::{
     DEFAULT_MARKOUT_HORIZONS_NS, DEFAULT_MARKOUT_LABELS, FillMarkoutRecord, HorizonMarkoutStats,
     MarkoutBucketSummary, MarkoutSummary, MarkoutTracker,

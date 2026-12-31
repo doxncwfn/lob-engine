@@ -123,6 +123,8 @@ pub struct StatsEngine {
     max_drawdown_usd: f64,
     prev_bar_mid: Option<f64>,
     prev_bar_pos_btc: f64,
+    last_mid_usd: Option<f64>,
+    last_extra_pnl_usd: f64,
     cum_alpha_usd: f64,
     turnover_usd: f64,
     fills: u64,
@@ -174,6 +176,8 @@ impl StatsEngine {
             max_drawdown_usd: 0.0,
             prev_bar_mid: None,
             prev_bar_pos_btc: 0.0,
+            last_mid_usd: None,
+            last_extra_pnl_usd: 0.0,
             cum_alpha_usd: 0.0,
             turnover_usd: 0.0,
             fills: 0,
@@ -202,6 +206,18 @@ impl StatsEngine {
         &self.bar_returns
     }
 
+    /// Updates the latest mark-to-market mid price and extra PnL without emitting a new bar.
+    /// Ensures `snapshot()` accounts accurately for fills occurring after the final bar.
+    #[inline]
+    pub fn update_mark_mid(&mut self, mid_usd: f64, extra_pnl_usd: f64) {
+        if mid_usd > 0.0 && mid_usd.is_finite() {
+            self.last_mid_usd = Some(mid_usd);
+        }
+        if extra_pnl_usd.is_finite() {
+            self.last_extra_pnl_usd = extra_pnl_usd;
+        }
+    }
+
     pub fn on_fill(&mut self, side: Side, price_usd: f64, qty_btc: f64, is_maker: bool) {
         if qty_btc <= 0.0 || price_usd <= 0.0 {
             return;
@@ -216,6 +232,9 @@ impl StatsEngine {
         self.fees_usd += fee;
         self.turnover_usd += notional;
         self.fills += 1;
+        if self.last_mid_usd.is_none() {
+            self.last_mid_usd = Some(price_usd);
+        }
         if is_maker {
             self.maker_fills += 1;
         } else {
@@ -262,6 +281,8 @@ impl StatsEngine {
         if mid_usd <= 0.0 || !mid_usd.is_finite() {
             return;
         }
+        self.last_mid_usd = Some(mid_usd);
+        self.last_extra_pnl_usd = extra_pnl_usd;
         let unreal = if self.position_btc.abs() > 1e-12 {
             self.position_btc * (mid_usd - self.avg_entry_usd)
         } else {
@@ -361,7 +382,18 @@ impl StatsEngine {
             None
         };
         let (ic, icir) = compute_ic_stats(&self.resolved_ic);
-        let gross = self.last_equity_usd + self.fees_usd;
+        let (gross, net) = if let Some(mid) = self.last_mid_usd {
+            let unreal = if self.position_btc.abs() > 1e-12 {
+                self.position_btc * (mid - self.avg_entry_usd)
+            } else {
+                0.0
+            };
+            let g = self.realized_pnl_usd + unreal + self.last_extra_pnl_usd;
+            (g, g - self.fees_usd)
+        } else {
+            let n = self.last_equity_usd;
+            (n + self.fees_usd, n)
+        };
         let maker_pct = if self.fills > 0 {
             (self.maker_fills as f64 / self.fills as f64) * 100.0
         } else {
@@ -377,7 +409,7 @@ impl StatsEngine {
             position_btc: self.position_btc,
             gross_pnl_usd: gross,
             fees_usd: self.fees_usd,
-            net_pnl_usd: self.last_equity_usd,
+            net_pnl_usd: net,
             alpha_pnl_usd: self.cum_alpha_usd,
             max_drawdown_usd: self.max_drawdown_usd,
             turnover_usd: self.turnover_usd,
@@ -605,5 +637,25 @@ mod tests {
             snap.alpha_pnl_usd
         );
         assert_eq!(snap.alpha_curve.len(), 2);
+    }
+
+    #[test]
+    fn gross_pnl_is_invariant_to_fees_with_tail_fill() {
+        let mut s_rebate = StatsEngine::new(FeeModel { maker_bps: -1.0, taker_bps: 4.0 }, 5, 1.0);
+        let mut s_fee = StatsEngine::new(FeeModel { maker_bps: 1.0, taker_bps: 4.0 }, 5, 1.0);
+        for s in [&mut s_rebate, &mut s_fee] {
+            s.on_fill(Side::Bid, 50_000.0, 1.0, true);
+            s.on_bar(50_010.0, 0.5, 0.0);
+            // Tail fill occurring after the final bar must not leak fees into gross_pnl_usd.
+            s.on_fill(Side::Ask, 50_020.0, 1.0, true);
+            s.update_mark_mid(50_020.0, 0.0);
+        }
+        let a = s_rebate.snapshot(0.0);
+        let b = s_fee.snapshot(0.0);
+        assert!((a.gross_pnl_usd - 20.0).abs() < 1e-9);
+        assert!((b.gross_pnl_usd - 20.0).abs() < 1e-9);
+        assert!((a.net_pnl_usd - (a.gross_pnl_usd - a.fees_usd)).abs() < 1e-9);
+        assert!((b.net_pnl_usd - (b.gross_pnl_usd - b.fees_usd)).abs() < 1e-9);
+        assert!(a.net_pnl_usd > b.net_pnl_usd);
     }
 }
